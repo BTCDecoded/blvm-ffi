@@ -1,0 +1,12 @@
+Package {
+    name: "blood_smoke"
+    entry: "blood_smoke.main"
+    toolchain: "0.0.26"
+    ffi: Ffi {
+        symbols: ["blvm_*"]
+        linux: Link {
+            libs: ["blvm_ffi", "pthread", "dl", "m"]
+            lib_dirs: ["vendor/lib"]
+        }
+    }
+}

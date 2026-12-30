@@ -1,0 +1,132 @@
+namespace blood_smoke
+
+@repr(C)
+@derive(Copy)
+pub struct BlvmBuffer {
+    ptr: u64
+    len: u64
+    cap: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BlvmNetworkParams {
+    magic: [u8; 4]
+    default_port: u16
+    pad0: u16
+    genesis_hash: [u8; 32]
+    max_target: u32
+    pad1: u32
+    halving_interval: u64
+}
+
+pub extern service BlvmFfi {
+    fn abi_version() -> u32 = "blvm_abi_version"
+    fn buffer_alloc(len: std.ffi.CSize) -> BlvmBuffer = "blvm_buffer_alloc"
+    fn buffer_free(move buf: BlvmBuffer) = "blvm_buffer_free"
+    fn last_error_len() -> std.ffi.CSize = "blvm_last_error_len"
+    fn selftest_panic() -> i32 = "blvm_abi_selftest_panic"
+    fn get_block_subsidy(height: u64) -> u64 = "blvm_get_block_subsidy"
+    fn check_proof_of_work(header: [u8]) -> i32 = "blvm_check_proof_of_work"
+    fn median_time_past(@ptr headers: [u8], count: std.ffi.CSize, mut out_mtp: u64) -> i32 = "blvm_median_time_past"
+    fn network_params(network_id: u32, mut out_params: BlvmNetworkParams) -> i32 = "blvm_network_params"
+    fn validate_message_limits(cmd: [u8], payload_len: std.ffi.CSize) -> i32 = "blvm_validate_message_limits"
+    fn encode_p2p_frame(network_id: u32, cmd: [u8], payload: [u8], mut out_frame: BlvmBuffer) -> i32 = "blvm_encode_p2p_frame"
+    fn calculate_chain_work(bits: u32, @ptr mut out_work32: [u8]) -> i32 = "blvm_calculate_chain_work"
+    fn should_reorganize(@ptr tip_work32: [u8], @ptr cand_work32: [u8]) -> i32 = "blvm_should_reorganize"
+}
+
+fn genesis_header() -> [u8; 80] {
+    [
+        0x01u8, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x3b, 0xa3, 0xed, 0xfd, 0x7a, 0x7b, 0x12, 0xb2,
+        0x7a, 0xc7, 0x2c, 0x3e, 0x67, 0x76, 0x8f, 0x61,
+        0x7f, 0xc8, 0x1b, 0xc3, 0x88, 0x8a, 0x51, 0x32,
+        0x3a, 0x9f, 0xb8, 0xaa, 0x4b, 0x1e, 0x5e, 0x4a,
+        0x29, 0xab, 0x5f, 0x49,
+        0xff, 0xff, 0x00, 0x1d,
+        0x1d, 0xac, 0x2b, 0x7c,
+    ]
+}
+
+fn empty_buffer() -> BlvmBuffer {
+    BlvmBuffer { ptr: 0u64, len: 0u64, cap: 0u64 }
+}
+
+fn zero_params() -> BlvmNetworkParams {
+    BlvmNetworkParams {
+        magic: [0u8, 0, 0, 0]
+        default_port: 0u16
+        pad0: 0u16
+        genesis_hash: [0u8; 32]
+        max_target: 0u32
+        pad1: 0u32
+        halving_interval: 0u64
+    }
+}
+
+pub fn run_smoke() needs { BlvmFfi } {
+    // 1. ABI version (0.2.0 == 0x0000_0200 == 512)
+    assert BlvmFfi.abi_version() == 512u32
+
+    // 2. Alloc + free round-trip
+    let buf = BlvmFfi.buffer_alloc(std.ffi.CSize.from_u64(32))
+    assert buf.len == 32u64
+    BlvmFfi.buffer_free(move buf)
+
+    // 3. Panic guard across Rust <-> Blood boundary
+    assert BlvmFfi.selftest_panic() == -99i32
+    assert BlvmFfi.last_error_len().to_u64() > 0u64
+
+    // 4. Subsidy halving schedule
+    assert BlvmFfi.get_block_subsidy(0u64) == 5000000000u64
+    assert BlvmFfi.get_block_subsidy(210000u64) == 2500000000u64
+    assert BlvmFfi.get_block_subsidy(840000u64) == 312500000u64
+
+    // 5. Genesis PoW & MTP
+    let hdr = genesis_header()
+    assert BlvmFfi.check_proof_of_work(hdr) == 0i32
+    let mtp = 0u64
+    assert BlvmFfi.median_time_past(hdr, std.ffi.CSize.from_u64(1), mut mtp) == 0i32
+    assert mtp == 1231006505u64
+
+    // 6. Network params
+    let params = zero_params()
+    assert BlvmFfi.network_params(0u32, mut params) == 0i32
+    assert params.default_port == 8333u16
+    assert params.halving_interval == 210000u64
+
+    // 7. P2P limits & frame encode
+    let ping_cmd = [0x70u8, 0x69, 0x6e, 0x67]
+    assert BlvmFfi.validate_message_limits(ping_cmd, std.ffi.CSize.from_u64(8)) == 0i32
+    assert BlvmFfi.validate_message_limits(ping_cmd, std.ffi.CSize.from_u64(5000000)) == -5i32
+    let payload = [1u8, 2, 3, 4, 5, 6, 7, 8]
+    let frame = empty_buffer()
+    assert BlvmFfi.encode_p2p_frame(0u32, ping_cmd, payload, mut frame) == 0i32
+    assert frame.len == 32u64
+    BlvmFfi.buffer_free(move frame)
+
+    // 8. Chain work & reorg comparison
+    let w1 = [0u8; 32]
+    let w2 = [0u8; 32]
+    assert BlvmFfi.calculate_chain_work(0x1d00ffffu32, mut w1) == 0i32
+    assert BlvmFfi.calculate_chain_work(0x1c00ffffu32, mut w2) == 0i32
+    assert BlvmFfi.should_reorganize(w1, w2) == 1i32
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { BlvmFfi } {
+        run_smoke()
+    }
+    std.sys.Stdio.write_out("ALL blvm-ffi BLOOD SMOKE TESTS PASSED\n")?
+}
+
+test "blvm_ffi_smoke" {
+    provide { BlvmFfi } {
+        run_smoke()
+    }
+}

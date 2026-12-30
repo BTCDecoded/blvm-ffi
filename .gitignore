@@ -1,0 +1,27 @@
+# Build artifacts
+/target/
+/ffi/blvm-ffi/tests/c_harness/build/
+/ffi/blvm-ffi/tests/blood_smoke/build/
+/ffi/blvm-ffi/fuzz/target/
+/ffi/blvm-ffi/fuzz/corpus/
+/ffi/blvm-ffi/fuzz/artifacts/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+
+# Blood cache / locks / local outputs
+/.blood/
+/node/target/
+/node/vendor/
+/node/build/
+
+# OS / Editor
+.DS_Store
+*.swp
+*~
+
+tests/c_harness/build/
+tests/blood_smoke/build/
+tests/blood_smoke/target/
