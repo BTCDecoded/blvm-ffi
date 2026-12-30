@@ -214,6 +214,28 @@ static void test_consensus_vectors(void) {
     assert(conn_rc == BLVM_OK);
     assert(undo.ptr != NULL && undo.len >= 5);
     assert(undo.ptr[0] == BLVM_UNDO_CODEC_VERSION);
+
+    /* Round-trip disconnect_block using the exact undo log from connect_block */
+    struct BlvmBuffer delta = { NULL, 0, 0 };
+    int32_t disc_rc = blvm_disconnect_block(
+        MAINNET_GENESIS_BLOCK, sizeof(MAINNET_GENESIS_BLOCK),
+        undo.ptr, undo.len, 0, &delta
+    );
+    assert(disc_rc == BLVM_OK);
+    assert(delta.ptr != NULL && delta.len >= 5);
+    assert(delta.ptr[0] == BLVM_DELTA_CODEC_VERSION);
+    blvm_buffer_free(delta);
+
+    /* Malformed undo blob & null output pointer checks */
+    uint8_t bad_undo[5] = { 0x99, 0x00, 0x00, 0x00, 0x00 };
+    assert(blvm_disconnect_block(
+        MAINNET_GENESIS_BLOCK, sizeof(MAINNET_GENESIS_BLOCK),
+        bad_undo, sizeof(bad_undo), 0, &delta
+    ) == BLVM_MALFORMED_INPUT);
+    assert(blvm_disconnect_block(
+        MAINNET_GENESIS_BLOCK, sizeof(MAINNET_GENESIS_BLOCK),
+        undo.ptr, undo.len, 0, NULL
+    ) == BLVM_INVALID_ARG);
     blvm_buffer_free(undo);
 
     /* Height > 0 WITHOUT required context must be rejected with BLVM_INVALID_ARG */

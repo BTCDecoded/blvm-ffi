@@ -25,6 +25,7 @@ use blvm_consensus::mempool::{
 };
 use blvm_consensus::mining::calculate_merkle_root_from_tx_ids;
 use blvm_consensus::pow::{U256, check_proof_of_work, get_block_proof, next_required_bits};
+use blvm_consensus::reorganization::disconnect_block;
 use blvm_consensus::serialization::block::{
     deserialize_block_header, deserialize_block_with_witnesses,
 };
@@ -36,8 +37,8 @@ use crate::abi_core::{
     BlvmBuffer, BlvmStatus, borrowed_slice, borrowed_typed_slice, ffi_guard, write_out,
 };
 use crate::codec::{
-    BlvmUtxoLookupBatchFn, decode_batch_utxo_response, encode_outpoint, encode_undo_log,
-    fetch_utxos_via_callback,
+    BlvmUtxoLookupBatchFn, decode_batch_utxo_response, decode_undo_log, encode_outpoint,
+    encode_undo_log, encode_utxo_delta, fetch_utxos_via_callback,
 };
 use crate::protocol::network_id_to_consensus;
 
@@ -926,6 +927,71 @@ pub unsafe extern "C" fn blvm_connect_block_with_utxos(
         }
         let undo_bytes = encode_undo_log(&undo_log)?;
         unsafe { write_out(out_undo_buf, BlvmBuffer::from_vec(undo_bytes), "out_undo_buf")? };
+        Ok(BlvmStatus::BlvmOk as i32)
+    })
+}
+
+/// Disconnect a previously connected block using the undo log returned by
+/// `blvm_connect_block` / `blvm_connect_block_with_utxos`.
+///
+/// Calls `blvm_consensus::reorganization::disconnect_block` and encodes the
+/// resulting UTXO delta (`BLVM_DELTA_CODEC_VERSION`) into `out_delta_buf`:
+///   - `version: u8` (`0x01`)
+///   - `count: u32 LE`
+///   - `count` entries of `(outpoint[36], action: u8, [coin])` where
+///     `action == 0` means remove and `action == 1` means restore.
+///
+/// Note: as documented upstream, `undo_log` must match `block`; `disconnect_block`
+/// applies the undo log as given without re-checking that it belongs to `block`.
+///
+/// # Safety
+/// Pointer parameters must be valid for reads/writes of their documented sizes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn blvm_disconnect_block(
+    block_ptr: *const u8,
+    block_len: usize,
+    undo_ptr: *const u8,
+    undo_len: usize,
+    height: u64,
+    out_delta_buf: *mut BlvmBuffer,
+) -> i32 {
+    ffi_guard(|| {
+        if out_delta_buf.is_null() {
+            return Err((
+                BlvmStatus::BlvmInvalidArg,
+                "output pointer out_delta_buf is null".to_string(),
+            ));
+        }
+        let block_raw = unsafe { borrowed_slice(block_ptr, block_len, "block")? };
+        let undo_raw = unsafe { borrowed_slice(undo_ptr, undo_len, "undo")? };
+
+        let (block, _witnesses) = deserialize_block_with_witnesses(block_raw).map_err(|e| {
+            (
+                BlvmStatus::BlvmMalformedInput,
+                format!("failed to deserialize block: {e}"),
+            )
+        })?;
+        let undo_log = decode_undo_log(undo_raw)?;
+
+        // Seed the working set with the coins created by this block (post-block state)
+        // and collect unique outpoints in deterministic order for the output delta.
+        let mut initial_utxos = blvm_consensus::types::UtxoSet::default();
+        let mut seen = HashSet::with_capacity(undo_log.entries.len());
+        let mut ordered_ops = Vec::with_capacity(undo_log.entries.len());
+        for entry in &undo_log.entries {
+            if seen.insert(entry.outpoint) {
+                ordered_ops.push(entry.outpoint);
+            }
+            if let Some(new_coin) = &entry.new_utxo {
+                initial_utxos.insert(entry.outpoint, Arc::clone(new_coin));
+            }
+        }
+
+        let updated_utxos = disconnect_block(&block, &undo_log, initial_utxos, height)
+            .map_err(|e| map_consensus_err("disconnect_block error", e))?;
+
+        let delta_bytes = encode_utxo_delta(&ordered_ops, &updated_utxos)?;
+        unsafe { write_out(out_delta_buf, BlvmBuffer::from_vec(delta_bytes), "out_delta_buf")? };
         Ok(BlvmStatus::BlvmOk as i32)
     })
 }

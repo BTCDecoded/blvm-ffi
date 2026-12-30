@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use blvm_consensus::reorganization::BlockUndoLog;
+use blvm_consensus::reorganization::{BlockUndoLog, UndoEntry};
 use blvm_consensus::serialization::varint::{decode_varint, encode_varint};
 use blvm_consensus::types::{OutPoint, UTXO, UtxoSet};
 
@@ -13,6 +13,9 @@ pub const BLVM_OUTPOINT_ENCODED_LEN: usize = 36;
 pub const BLVM_UNDO_CODEC_VERSION: u8 = 0x01;
 pub const BLVM_UNDO_FLAG_HAS_PREV: u8 = 0x01;
 pub const BLVM_UNDO_FLAG_HAS_NEW: u8 = 0x02;
+pub const BLVM_DELTA_CODEC_VERSION: u8 = 0x01;
+pub const BLVM_DELTA_ACTION_REMOVE: u8 = 0x00;
+pub const BLVM_DELTA_ACTION_RESTORE: u8 = 0x01;
 
 const MAX_COIN_SCRIPT_LEN: usize = 4_000_000;
 
@@ -288,6 +291,129 @@ pub fn encode_undo_log(undo: &BlockUndoLog) -> Result<Vec<u8>, (BlvmStatus, Stri
         }
         if let Some(new_u) = &entry.new_utxo {
             encode_coin(new_u.as_ref(), &mut out)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn decode_outpoint(data: &[u8], cursor: &mut usize) -> Result<OutPoint, (BlvmStatus, String)> {
+    let end = cursor.checked_add(BLVM_OUTPOINT_ENCODED_LEN).ok_or_else(|| {
+        (
+            BlvmStatus::BlvmMalformedInput,
+            "outpoint cursor overflow".to_string(),
+        )
+    })?;
+    let bytes = data.get(*cursor..end).ok_or_else(|| {
+        (
+            BlvmStatus::BlvmMalformedInput,
+            "truncated outpoint bytes".to_string(),
+        )
+    })?;
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&bytes[..32]);
+    let index = u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
+    *cursor = end;
+    Ok(OutPoint { hash, index })
+}
+
+pub fn decode_undo_log(data: &[u8]) -> Result<BlockUndoLog, (BlvmStatus, String)> {
+    if data.len() < 5 {
+        return Err((
+            BlvmStatus::BlvmMalformedInput,
+            format!("undo log too short: {} bytes (minimum 5)", data.len()),
+        ));
+    }
+    if data[0] != BLVM_UNDO_CODEC_VERSION {
+        return Err((
+            BlvmStatus::BlvmMalformedInput,
+            format!(
+                "unsupported undo codec version 0x{:02x} (expected 0x{:02x})",
+                data[0], BLVM_UNDO_CODEC_VERSION
+            ),
+        ));
+    }
+    let count = u32::from_le_bytes([data[1], data[2], data[3], data[4]]) as usize;
+    let mut cursor = 5usize;
+    let mut entries = Vec::with_capacity(count.min(4096));
+
+    for _ in 0..count {
+        let outpoint = decode_outpoint(data, &mut cursor)?;
+        let flags = *data.get(cursor).ok_or_else(|| {
+            (
+                BlvmStatus::BlvmMalformedInput,
+                "truncated undo entry before flags byte".to_string(),
+            )
+        })?;
+        cursor += 1;
+        let known_flags = BLVM_UNDO_FLAG_HAS_PREV | BLVM_UNDO_FLAG_HAS_NEW;
+        if (flags & !known_flags) != 0 {
+            return Err((
+                BlvmStatus::BlvmMalformedInput,
+                format!("unknown undo entry flags 0x{flags:02x}"),
+            ));
+        }
+        let previous_utxo = if (flags & BLVM_UNDO_FLAG_HAS_PREV) != 0 {
+            let coin = decode_coin(data, &mut cursor)
+                .map_err(|(_, msg)| (BlvmStatus::BlvmMalformedInput, msg))?;
+            Some(Arc::new(coin))
+        } else {
+            None
+        };
+        let new_utxo = if (flags & BLVM_UNDO_FLAG_HAS_NEW) != 0 {
+            let coin = decode_coin(data, &mut cursor)
+                .map_err(|(_, msg)| (BlvmStatus::BlvmMalformedInput, msg))?;
+            Some(Arc::new(coin))
+        } else {
+            None
+        };
+        entries.push(UndoEntry {
+            outpoint,
+            previous_utxo,
+            new_utxo,
+        });
+    }
+
+    if cursor != data.len() {
+        return Err((
+            BlvmStatus::BlvmMalformedInput,
+            format!("undo log has {} trailing bytes", data.len() - cursor),
+        ));
+    }
+
+    Ok(BlockUndoLog { entries })
+}
+
+/// Encode the UTXO delta resulting from `disconnect_block` into a versioned
+/// byte buffer for the caller's database.
+///
+/// Format:
+///   - `version: u8` (`BLVM_DELTA_CODEC_VERSION = 0x01`)
+///   - `count: u32 LE`
+///   - `count` records of:
+///     - `outpoint: 36 bytes` (`hash32 || index u32 LE`)
+///     - `action: u8` (`0x00 = remove`, `0x01 = restore`)
+///     - if `action == 0x01`: `Coin` (same encoding as batch UTXO / undo codec)
+pub fn encode_utxo_delta(
+    ordered_ops: &[OutPoint],
+    updated_utxos: &UtxoSet,
+) -> Result<Vec<u8>, (BlvmStatus, String)> {
+    let count = u32::try_from(ordered_ops.len()).map_err(|_| {
+        (
+            BlvmStatus::BlvmMalformedInput,
+            format!("delta entry count {} exceeds u32 max", ordered_ops.len()),
+        )
+    })?;
+    let mut out = Vec::with_capacity(5 + ordered_ops.len() * 64);
+    out.push(BLVM_DELTA_CODEC_VERSION);
+    out.extend_from_slice(&count.to_le_bytes());
+
+    for op in ordered_ops {
+        encode_outpoint(op, &mut out);
+        if let Some(coin) = updated_utxos.get(op) {
+            out.push(BLVM_DELTA_ACTION_RESTORE);
+            encode_coin(coin.as_ref(), &mut out)?;
+        } else {
+            out.push(BLVM_DELTA_ACTION_REMOVE);
         }
     }
     Ok(out)

@@ -42,6 +42,12 @@
 
 #define BLVM_UNDO_FLAG_HAS_NEW 2
 
+#define BLVM_DELTA_CODEC_VERSION 1
+
+#define BLVM_DELTA_ACTION_REMOVE 0
+
+#define BLVM_DELTA_ACTION_RESTORE 1
+
 #define BLVM_VERIFY_FLAG_STANDARD (1 << 0)
 
 #define BLVM_VERIFY_FLAG_FULL_SCRIPTS (1 << 1)
@@ -369,6 +375,30 @@ int32_t blvm_connect_block_with_utxos(uint32_t network_id,
                                       uintptr_t prev_mtp_count,
                                       bool skip_scripts,
                                       struct BlvmBuffer *out_undo_buf);
+
+/**
+ * Disconnect a previously connected block using the undo log returned by
+ * `blvm_connect_block` / `blvm_connect_block_with_utxos`.
+ *
+ * Calls `blvm_consensus::reorganization::disconnect_block` and encodes the
+ * resulting UTXO delta (`BLVM_DELTA_CODEC_VERSION`) into `out_delta_buf`:
+ *   - `version: u8` (`0x01`)
+ *   - `count: u32 LE`
+ *   - `count` entries of `(outpoint[36], action: u8, [coin])` where
+ *     `action == 0` means remove and `action == 1` means restore.
+ *
+ * Note: as documented upstream, `undo_log` must match `block`; `disconnect_block`
+ * applies the undo log as given without re-checking that it belongs to `block`.
+ *
+ * # Safety
+ * Pointer parameters must be valid for reads/writes of their documented sizes.
+ */
+int32_t blvm_disconnect_block(const uint8_t *block_ptr,
+                              uintptr_t block_len,
+                              const uint8_t *undo_ptr,
+                              uintptr_t undo_len,
+                              uint64_t height,
+                              struct BlvmBuffer *out_delta_buf);
 
 /**
  * # Safety
