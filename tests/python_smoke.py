@@ -4,7 +4,7 @@
 import ctypes
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[1]
 LIB_RELEASE = ROOT / "target" / "release" / "libblvm_ffi.so"
 LIB_DEBUG = ROOT / "target" / "debug" / "libblvm_ffi.so"
 LIB = LIB_RELEASE if LIB_RELEASE.exists() else LIB_DEBUG
