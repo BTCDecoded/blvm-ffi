@@ -137,7 +137,10 @@ pub unsafe extern "C" fn blvm_validate_message_limits(
         if cmd_bytes.is_empty() || cmd_bytes.len() > 12 {
             return Err((
                 BlvmStatus::BlvmProtocolInvalid,
-                format!("command length {} out of valid range 1..=12", cmd_bytes.len()),
+                format!(
+                    "command length {} out of valid range 1..=12",
+                    cmd_bytes.len()
+                ),
             ));
         }
         let cmd = std::str::from_utf8(cmd_bytes).map_err(|_| {
@@ -280,8 +283,8 @@ pub unsafe extern "C" fn blvm_decode_p2p_frame(
         })?;
         let raw = unsafe { borrowed_slice(raw_ptr, raw_len, "raw_frame")? };
         let expected_magic_le = u32::from_le_bytes(nc.magic_bytes);
-        let (cmd, payload) =
-            parse_p2p_frame(raw, expected_magic_le, is_known_p2p_command).map_err(|e| {
+        let (cmd, payload) = parse_p2p_frame(raw, expected_magic_le, is_known_p2p_command)
+            .map_err(|e| {
                 (
                     BlvmStatus::BlvmProtocolInvalid,
                     format!("parse_p2p_frame failed: {e}"),

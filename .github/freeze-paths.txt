@@ -1,0 +1,3 @@
+# C ABI sources. A change here can alter the foreign-node contract.
+src/
+include/blvm_ffi.h

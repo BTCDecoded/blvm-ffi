@@ -35,7 +35,7 @@ tsan: $(BUILD) $(LIB_STATIC)
 	TSAN_OPTIONS=halt_on_error=1 ./$(BUILD)/test_blvm_ffi_tsan
 
 valgrind: strict
-	valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite,indirect --error-exitcode=1 ./$(BUILD)/test_blvm_ffi
+	./run-valgrind.sh
 
 test-all: strict asan tsan valgrind
 

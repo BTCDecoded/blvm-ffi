@@ -97,10 +97,9 @@ fn collect_block_unique_outpoints(block: &Block) -> Vec<OutPoint> {
 
 fn map_consensus_err(label: &str, e: ConsensusError) -> (BlvmStatus, String) {
     match e {
-        ConsensusError::ContextUnavailable(msg) => (
-            BlvmStatus::BlvmCallbackFailed,
-            format!("{label}: {msg}"),
-        ),
+        ConsensusError::ContextUnavailable(msg) => {
+            (BlvmStatus::BlvmCallbackFailed, format!("{label}: {msg}"))
+        }
         other => (
             BlvmStatus::BlvmConsensusInvalid,
             format!("{label}: {other}"),
@@ -176,10 +175,7 @@ fn build_validated_block_context(
 /// # Safety
 /// `header_ptr` must be valid for reads of `header_len` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn blvm_check_proof_of_work(
-    header_ptr: *const u8,
-    header_len: usize,
-) -> i32 {
+pub unsafe extern "C" fn blvm_check_proof_of_work(header_ptr: *const u8, header_len: usize) -> i32 {
     ffi_guard(|| {
         let bytes = unsafe { borrowed_slice(header_ptr, header_len, "header")? };
         if bytes.len() != 80 {
@@ -267,12 +263,13 @@ pub unsafe extern "C" fn blvm_merkle_root(
 pub unsafe extern "C" fn blvm_check_transaction(tx_ptr: *const u8, tx_len: usize) -> i32 {
     ffi_guard(|| {
         let raw = unsafe { borrowed_slice(tx_ptr, tx_len, "tx")? };
-        let (tx, _witnesses, consumed) = deserialize_transaction_with_witness(raw).map_err(|e| {
-            (
-                BlvmStatus::BlvmMalformedInput,
-                format!("failed to deserialize transaction: {e}"),
-            )
-        })?;
+        let (tx, _witnesses, consumed) =
+            deserialize_transaction_with_witness(raw).map_err(|e| {
+                (
+                    BlvmStatus::BlvmMalformedInput,
+                    format!("failed to deserialize transaction: {e}"),
+                )
+            })?;
         if consumed != raw.len() {
             return Err((
                 BlvmStatus::BlvmMalformedInput,
@@ -317,7 +314,8 @@ pub unsafe extern "C" fn blvm_next_required_bits(
             ));
         }
         let network = network_id_to_consensus(network_id)?;
-        let ancestors = unsafe { borrowed_typed_slice(ancestors_ptr, ancestor_count, "ancestors")? };
+        let ancestors =
+            unsafe { borrowed_typed_slice(ancestors_ptr, ancestor_count, "ancestors")? };
         if height > 0 && ancestors.is_empty() {
             return Err((
                 BlvmStatus::BlvmInvalidArg,
@@ -328,13 +326,14 @@ pub unsafe extern "C" fn blvm_next_required_bits(
         for a in ancestors {
             map.insert(a.height, (u64::from(a.bits), a.timestamp));
         }
-        let bits_opt = next_required_bits(network, height, block_timestamp, &|h| map.get(&h).copied())
-            .map_err(|e| {
-                (
-                    BlvmStatus::BlvmConsensusInvalid,
-                    format!("next_required_bits failed: {e}"),
-                )
-            })?;
+        let bits_opt =
+            next_required_bits(network, height, block_timestamp, &|h| map.get(&h).copied())
+                .map_err(|e| {
+                    (
+                        BlvmStatus::BlvmConsensusInvalid,
+                        format!("next_required_bits failed: {e}"),
+                    )
+                })?;
         let bits = bits_opt.ok_or_else(|| {
             (
                 BlvmStatus::BlvmInvalidArg,
@@ -430,8 +429,15 @@ pub unsafe extern "C" fn blvm_verify_tx_inputs(
 
         match check_transaction(&tx) {
             Ok(ValidationResult::Valid) => {}
-            Ok(ValidationResult::Invalid(reason)) => return Err((BlvmStatus::BlvmConsensusInvalid, reason)),
-            Err(e) => return Err((BlvmStatus::BlvmConsensusInvalid, format!("transaction check error: {e}"))),
+            Ok(ValidationResult::Invalid(reason)) => {
+                return Err((BlvmStatus::BlvmConsensusInvalid, reason));
+            }
+            Err(e) => {
+                return Err((
+                    BlvmStatus::BlvmConsensusInvalid,
+                    format!("transaction check error: {e}"),
+                ));
+            }
         }
         if is_coinbase(&tx) {
             return Err((
@@ -442,8 +448,18 @@ pub unsafe extern "C" fn blvm_verify_tx_inputs(
         if (flags & BLVM_VERIFY_FLAG_STANDARD) != 0 {
             match is_standard_tx(&tx) {
                 Ok(true) => {}
-                Ok(false) => return Err((BlvmStatus::BlvmPolicyRejected, "transaction failed standardness policy".to_string())),
-                Err(e) => return Err((BlvmStatus::BlvmPolicyRejected, format!("standardness check error: {e}"))),
+                Ok(false) => {
+                    return Err((
+                        BlvmStatus::BlvmPolicyRejected,
+                        "transaction failed standardness policy".to_string(),
+                    ));
+                }
+                Err(e) => {
+                    return Err((
+                        BlvmStatus::BlvmPolicyRejected,
+                        format!("standardness check error: {e}"),
+                    ));
+                }
             }
         }
 
@@ -458,15 +474,19 @@ pub unsafe extern "C" fn blvm_verify_tx_inputs(
             }
         }
 
-        let lock_time_ref = if mtp_unix > 0 { mtp_unix } else { network_time_unix };
+        let lock_time_ref = if mtp_unix > 0 {
+            mtp_unix
+        } else {
+            network_time_unix
+        };
         if !is_final_tx(&tx, tip_height, lock_time_ref) {
             return Err((
                 BlvmStatus::BlvmConsensusInvalid,
                 "transaction is not final at tip_height/mtp_unix".to_string(),
             ));
         }
-        let (input_res, fee) =
-            check_tx_inputs_with_utxos(&tx, &utxo_set, tip_height, None).map_err(|e| {
+        let (input_res, fee) = check_tx_inputs_with_utxos(&tx, &utxo_set, tip_height, None)
+            .map_err(|e| {
                 (
                     BlvmStatus::BlvmConsensusInvalid,
                     format!("check_tx_inputs failed: {e}"),
@@ -505,11 +525,24 @@ pub unsafe extern "C" fn blvm_verify_tx_inputs(
             } else {
                 None
             };
-            let wit_opt = if witnesses.is_empty() { None } else { Some(witnesses.as_slice()) };
-            match accept_to_memory_pool(&tx, wit_opt, &utxo_set, &mempool, tip_height, time_ctx, network, None) {
+            let wit_opt = if witnesses.is_empty() {
+                None
+            } else {
+                Some(witnesses.as_slice())
+            };
+            match accept_to_memory_pool(
+                &tx, wit_opt, &utxo_set, &mempool, tip_height, time_ctx, network, None,
+            ) {
                 Ok(MempoolResult::Accepted) => {}
-                Ok(MempoolResult::Rejected(reason)) => return Err((BlvmStatus::BlvmPolicyRejected, reason)),
-                Err(e) => return Err((BlvmStatus::BlvmConsensusInvalid, format!("accept_to_memory_pool error: {e}"))),
+                Ok(MempoolResult::Rejected(reason)) => {
+                    return Err((BlvmStatus::BlvmPolicyRejected, reason));
+                }
+                Err(e) => {
+                    return Err((
+                        BlvmStatus::BlvmConsensusInvalid,
+                        format!("accept_to_memory_pool error: {e}"),
+                    ));
+                }
             }
         }
         if !out_fee_sats.is_null() {
@@ -551,8 +584,10 @@ pub unsafe extern "C" fn blvm_connect_block(
         }
         let network = network_id_to_consensus(network_id)?;
         let raw = unsafe { borrowed_slice(block_ptr, block_len, "block")? };
-        let ancestors = unsafe { borrowed_typed_slice(ancestors_ptr, ancestor_count, "ancestors")? };
-        let prev_mtps = unsafe { borrowed_typed_slice(prev_mtps_ptr, prev_mtp_count, "prev_mtps")? };
+        let ancestors =
+            unsafe { borrowed_typed_slice(ancestors_ptr, ancestor_count, "ancestors")? };
+        let prev_mtps =
+            unsafe { borrowed_typed_slice(prev_mtps_ptr, prev_mtp_count, "prev_mtps")? };
 
         let (block, witnesses) = deserialize_block_with_witnesses(raw).map_err(|e| {
             (
@@ -576,14 +611,15 @@ pub unsafe extern "C" fn blvm_connect_block(
 
         let (result, undo_log) = if skip_scripts {
             let (res, _new_utxos, _txids, _delta, undo) = connect_block_ibd_with_undo(
-                &block, &witnesses, utxo_set, height, &context,
-                None, None, None, None, None, None, true, true,
+                &block, &witnesses, utxo_set, height, &context, None, None, None, None, None, None,
+                true, true,
             )
             .map_err(|e| map_consensus_err("connect_block_ibd_with_undo error", e))?;
             (res, undo)
         } else {
-            let (res, _new_utxos, undo) = connect_block(&block, &witnesses, utxo_set, height, &context)
-                .map_err(|e| map_consensus_err("connect_block error", e))?;
+            let (res, _new_utxos, undo) =
+                connect_block(&block, &witnesses, utxo_set, height, &context)
+                    .map_err(|e| map_consensus_err("connect_block error", e))?;
             (res, undo)
         };
         if let ValidationResult::Invalid(reason) = result {
@@ -591,7 +627,13 @@ pub unsafe extern "C" fn blvm_connect_block(
         }
 
         let undo_bytes = encode_undo_log(&undo_log)?;
-        unsafe { write_out(out_undo_buf, BlvmBuffer::from_vec(undo_bytes), "out_undo_buf")? };
+        unsafe {
+            write_out(
+                out_undo_buf,
+                BlvmBuffer::from_vec(undo_bytes),
+                "out_undo_buf",
+            )?
+        };
         Ok(BlvmStatus::BlvmOk as i32)
     })
 }
@@ -657,12 +699,13 @@ pub unsafe extern "C" fn blvm_collect_tx_outpoints(
             ));
         }
         let raw = unsafe { borrowed_slice(tx_ptr, tx_len, "tx")? };
-        let (tx, _witnesses, consumed) = deserialize_transaction_with_witness(raw).map_err(|e| {
-            (
-                BlvmStatus::BlvmMalformedInput,
-                format!("failed to deserialize transaction: {e}"),
-            )
-        })?;
+        let (tx, _witnesses, consumed) =
+            deserialize_transaction_with_witness(raw).map_err(|e| {
+                (
+                    BlvmStatus::BlvmMalformedInput,
+                    format!("failed to deserialize transaction: {e}"),
+                )
+            })?;
         if consumed != raw.len() {
             return Err((
                 BlvmStatus::BlvmMalformedInput,
@@ -678,7 +721,13 @@ pub unsafe extern "C" fn blvm_collect_tx_outpoints(
                 }
             }
         }
-        unsafe { write_out(out_outpoints_buf, BlvmBuffer::from_vec(out), "out_outpoints_buf")? };
+        unsafe {
+            write_out(
+                out_outpoints_buf,
+                BlvmBuffer::from_vec(out),
+                "out_outpoints_buf",
+            )?
+        };
         Ok(BlvmStatus::BlvmOk as i32)
     })
 }
@@ -713,7 +762,13 @@ pub unsafe extern "C" fn blvm_collect_block_outpoints(
         for op in &unique {
             encode_outpoint(op, &mut out);
         }
-        unsafe { write_out(out_outpoints_buf, BlvmBuffer::from_vec(out), "out_outpoints_buf")? };
+        unsafe {
+            write_out(
+                out_outpoints_buf,
+                BlvmBuffer::from_vec(out),
+                "out_outpoints_buf",
+            )?
+        };
         Ok(BlvmStatus::BlvmOk as i32)
     })
 }
@@ -753,8 +808,15 @@ pub unsafe extern "C" fn blvm_verify_tx_inputs_with_utxos(
         }
         match check_transaction(&tx) {
             Ok(ValidationResult::Valid) => {}
-            Ok(ValidationResult::Invalid(reason)) => return Err((BlvmStatus::BlvmConsensusInvalid, reason)),
-            Err(e) => return Err((BlvmStatus::BlvmConsensusInvalid, format!("transaction check error: {e}"))),
+            Ok(ValidationResult::Invalid(reason)) => {
+                return Err((BlvmStatus::BlvmConsensusInvalid, reason));
+            }
+            Err(e) => {
+                return Err((
+                    BlvmStatus::BlvmConsensusInvalid,
+                    format!("transaction check error: {e}"),
+                ));
+            }
         }
         if is_coinbase(&tx) {
             return Err((
@@ -765,8 +827,18 @@ pub unsafe extern "C" fn blvm_verify_tx_inputs_with_utxos(
         if (flags & BLVM_VERIFY_FLAG_STANDARD) != 0 {
             match is_standard_tx(&tx) {
                 Ok(true) => {}
-                Ok(false) => return Err((BlvmStatus::BlvmPolicyRejected, "transaction failed standardness policy".to_string())),
-                Err(e) => return Err((BlvmStatus::BlvmPolicyRejected, format!("standardness check error: {e}"))),
+                Ok(false) => {
+                    return Err((
+                        BlvmStatus::BlvmPolicyRejected,
+                        "transaction failed standardness policy".to_string(),
+                    ));
+                }
+                Err(e) => {
+                    return Err((
+                        BlvmStatus::BlvmPolicyRejected,
+                        format!("standardness check error: {e}"),
+                    ));
+                }
             }
         }
 
@@ -790,15 +862,19 @@ pub unsafe extern "C" fn blvm_verify_tx_inputs_with_utxos(
             }
         }
 
-        let lock_time_ref = if mtp_unix > 0 { mtp_unix } else { network_time_unix };
+        let lock_time_ref = if mtp_unix > 0 {
+            mtp_unix
+        } else {
+            network_time_unix
+        };
         if !is_final_tx(&tx, tip_height, lock_time_ref) {
             return Err((
                 BlvmStatus::BlvmConsensusInvalid,
                 "transaction is not final at tip_height/mtp_unix".to_string(),
             ));
         }
-        let (input_res, fee) =
-            check_tx_inputs_with_utxos(&tx, &utxo_set, tip_height, None).map_err(|e| {
+        let (input_res, fee) = check_tx_inputs_with_utxos(&tx, &utxo_set, tip_height, None)
+            .map_err(|e| {
                 (
                     BlvmStatus::BlvmConsensusInvalid,
                     format!("check_tx_inputs failed: {e}"),
@@ -837,11 +913,24 @@ pub unsafe extern "C" fn blvm_verify_tx_inputs_with_utxos(
             } else {
                 None
             };
-            let wit_opt = if witnesses.is_empty() { None } else { Some(witnesses.as_slice()) };
-            match accept_to_memory_pool(&tx, wit_opt, &utxo_set, &mempool, tip_height, time_ctx, network, None) {
+            let wit_opt = if witnesses.is_empty() {
+                None
+            } else {
+                Some(witnesses.as_slice())
+            };
+            match accept_to_memory_pool(
+                &tx, wit_opt, &utxo_set, &mempool, tip_height, time_ctx, network, None,
+            ) {
                 Ok(MempoolResult::Accepted) => {}
-                Ok(MempoolResult::Rejected(reason)) => return Err((BlvmStatus::BlvmPolicyRejected, reason)),
-                Err(e) => return Err((BlvmStatus::BlvmConsensusInvalid, format!("accept_to_memory_pool error: {e}"))),
+                Ok(MempoolResult::Rejected(reason)) => {
+                    return Err((BlvmStatus::BlvmPolicyRejected, reason));
+                }
+                Err(e) => {
+                    return Err((
+                        BlvmStatus::BlvmConsensusInvalid,
+                        format!("accept_to_memory_pool error: {e}"),
+                    ));
+                }
             }
         }
         if !out_fee_sats.is_null() {
@@ -884,8 +973,10 @@ pub unsafe extern "C" fn blvm_connect_block_with_utxos(
         let network = network_id_to_consensus(network_id)?;
         let raw = unsafe { borrowed_slice(block_ptr, block_len, "block")? };
         let utxos_raw = unsafe { borrowed_slice(utxos_ptr, utxos_len, "utxos")? };
-        let ancestors = unsafe { borrowed_typed_slice(ancestors_ptr, ancestor_count, "ancestors")? };
-        let prev_mtps = unsafe { borrowed_typed_slice(prev_mtps_ptr, prev_mtp_count, "prev_mtps")? };
+        let ancestors =
+            unsafe { borrowed_typed_slice(ancestors_ptr, ancestor_count, "ancestors")? };
+        let prev_mtps =
+            unsafe { borrowed_typed_slice(prev_mtps_ptr, prev_mtp_count, "prev_mtps")? };
 
         let (block, witnesses) = deserialize_block_with_witnesses(raw).map_err(|e| {
             (
@@ -912,21 +1003,28 @@ pub unsafe extern "C" fn blvm_connect_block_with_utxos(
 
         let (result, undo_log) = if skip_scripts {
             let (res, _new_utxos, _txids, _delta, undo) = connect_block_ibd_with_undo(
-                &block, &witnesses, utxo_set, height, &context,
-                None, None, None, None, None, None, true, true,
+                &block, &witnesses, utxo_set, height, &context, None, None, None, None, None, None,
+                true, true,
             )
             .map_err(|e| map_consensus_err("connect_block_ibd_with_undo error", e))?;
             (res, undo)
         } else {
-            let (res, _new_utxos, undo) = connect_block(&block, &witnesses, utxo_set, height, &context)
-                .map_err(|e| map_consensus_err("connect_block error", e))?;
+            let (res, _new_utxos, undo) =
+                connect_block(&block, &witnesses, utxo_set, height, &context)
+                    .map_err(|e| map_consensus_err("connect_block error", e))?;
             (res, undo)
         };
         if let ValidationResult::Invalid(reason) = result {
             return Err((BlvmStatus::BlvmConsensusInvalid, reason));
         }
         let undo_bytes = encode_undo_log(&undo_log)?;
-        unsafe { write_out(out_undo_buf, BlvmBuffer::from_vec(undo_bytes), "out_undo_buf")? };
+        unsafe {
+            write_out(
+                out_undo_buf,
+                BlvmBuffer::from_vec(undo_bytes),
+                "out_undo_buf",
+            )?
+        };
         Ok(BlvmStatus::BlvmOk as i32)
     })
 }
@@ -991,7 +1089,13 @@ pub unsafe extern "C" fn blvm_disconnect_block(
             .map_err(|e| map_consensus_err("disconnect_block error", e))?;
 
         let delta_bytes = encode_utxo_delta(&ordered_ops, &updated_utxos)?;
-        unsafe { write_out(out_delta_buf, BlvmBuffer::from_vec(delta_bytes), "out_delta_buf")? };
+        unsafe {
+            write_out(
+                out_delta_buf,
+                BlvmBuffer::from_vec(delta_bytes),
+                "out_delta_buf",
+            )?
+        };
         Ok(BlvmStatus::BlvmOk as i32)
     })
 }

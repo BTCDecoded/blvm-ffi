@@ -33,7 +33,10 @@ impl Rng {
 #[test]
 fn abi_version_and_panic_guard() {
     assert_eq!(blvm_abi_version(), BLVM_ABI_VERSION_PACKED);
-    assert_eq!(blvm_abi_selftest_panic(), BlvmStatus::BlvmInternalPanic as i32);
+    assert_eq!(
+        blvm_abi_selftest_panic(),
+        BlvmStatus::BlvmInternalPanic as i32
+    );
     let len = blvm_last_error_len();
     assert!(len > 0);
     let mut out = vec![0u8; len + 1];
@@ -63,7 +66,8 @@ fn fuzz_smoke_all_entry_points_never_crash() {
         let _ = unsafe { blvm_median_time_past(data.as_ptr(), data.len() / 80, &mut mtp) };
 
         let mut bits = 0u32;
-        let _ = unsafe { blvm_next_required_bits(0, 1, 1231006505, std::ptr::null(), 0, &mut bits) };
+        let _ =
+            unsafe { blvm_next_required_bits(0, 1, 1231006505, std::ptr::null(), 0, &mut bits) };
 
         let mut ops = BlvmBuffer::empty();
         if unsafe { blvm_collect_block_outpoints(data.as_ptr(), data.len(), &mut ops) }
@@ -85,7 +89,14 @@ fn fuzz_smoke_all_entry_points_never_crash() {
 
         let mut frame = BlvmBuffer::empty();
         if unsafe {
-            blvm_encode_p2p_frame(0, b"ping".as_ptr(), 4, data.as_ptr(), data.len(), &mut frame)
+            blvm_encode_p2p_frame(
+                0,
+                b"ping".as_ptr(),
+                4,
+                data.as_ptr(),
+                data.len(),
+                &mut frame,
+            )
         } == BlvmStatus::BlvmOk as i32
         {
             unsafe { blvm_buffer_free(frame) };

@@ -186,7 +186,10 @@ pub unsafe fn fetch_utxos_via_callback(
         } else {
             BlvmStatus::BlvmCallbackFailed
         };
-        return Err((status, format!("utxo_lookup_batch_cb returned error code {rc}")));
+        return Err((
+            status,
+            format!("utxo_lookup_batch_cb returned error code {rc}"),
+        ));
     }
 
     if resp_buf.len == 0 {
@@ -297,12 +300,14 @@ pub fn encode_undo_log(undo: &BlockUndoLog) -> Result<Vec<u8>, (BlvmStatus, Stri
 }
 
 pub fn decode_outpoint(data: &[u8], cursor: &mut usize) -> Result<OutPoint, (BlvmStatus, String)> {
-    let end = cursor.checked_add(BLVM_OUTPOINT_ENCODED_LEN).ok_or_else(|| {
-        (
-            BlvmStatus::BlvmMalformedInput,
-            "outpoint cursor overflow".to_string(),
-        )
-    })?;
+    let end = cursor
+        .checked_add(BLVM_OUTPOINT_ENCODED_LEN)
+        .ok_or_else(|| {
+            (
+                BlvmStatus::BlvmMalformedInput,
+                "outpoint cursor overflow".to_string(),
+            )
+        })?;
     let bytes = data.get(*cursor..end).ok_or_else(|| {
         (
             BlvmStatus::BlvmMalformedInput,
