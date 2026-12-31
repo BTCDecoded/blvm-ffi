@@ -1,4 +1,4 @@
-//! Deterministic unit & adversarial fuzz-smoke tests for `blvm-ffi` (v0.4.0).
+//! Deterministic unit & adversarial fuzz-smoke tests for `blvm-ffi` (v1.0.0).
 
 use blvm_consensus::types::{OutPoint, UtxoSet};
 use blvm_ffi::abi_core::{

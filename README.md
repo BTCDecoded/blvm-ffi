@@ -4,7 +4,7 @@ Thin C ABI (`extern "C"`) over [`BTCDecoded/blvm-consensus`](https://github.com/
 
 This repository is its own build root with `panic = "unwind"` so `std::panic::catch_unwind` guards every `extern "C"` entry point. A panic returns `BLVM_INTERNAL_PANIC = -99`.
 
-ABI `0.4.0`. `0.4.x` may add exports. `1.0` freezes the C surface after a foreign-node IBD on the published crate.
+ABI `1.0.0`. The C surface is frozen. A later incompatible change needs a new major ABI.
 
 ## Pins
 

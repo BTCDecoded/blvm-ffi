@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "blvm-ffi"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "blvm-consensus",
  "blvm-protocol",

@@ -1,6 +1,6 @@
 # RFC: `blvm-ffi` C ABI
 
-**Status:** ABI `0.4.0`  
+**Status:** ABI `1.0.0`  
 **Repository:** `BTCDecoded/blvm-ffi`  
 **Pins:** `blvm-consensus` `0.1.117`, `blvm-protocol` `0.1.76`
 

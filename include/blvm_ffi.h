@@ -24,11 +24,11 @@
 
 /**
  * Packed semantic version: `(major << 16) | (minor << 8) | patch`.
- * Currently `0.4.0` (`0x0000_0400`).
+ * Currently `1.0.0` (`0x0001_0000`).
  */
-#define BLVM_ABI_VERSION_MAJOR 0
+#define BLVM_ABI_VERSION_MAJOR 1
 
-#define BLVM_ABI_VERSION_MINOR 4
+#define BLVM_ABI_VERSION_MINOR 0
 
 #define BLVM_ABI_VERSION_PATCH 0
 
