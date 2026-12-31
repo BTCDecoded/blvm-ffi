@@ -46,6 +46,8 @@ jobs:
           command -v python3
           command -v valgrind
           valgrind --version
+          command -v docker
+          docker info >/dev/null
 
       - name: Build
         run: cargo build --locked
