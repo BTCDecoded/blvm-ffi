@@ -52,8 +52,7 @@ fn codec_undo_delta_utxo_and_frames_never_crash() {
 
 #[test]
 fn leftover_block_byte_is_rejected_when_decoder_checks() {
-    // Mainnet genesis is 285 bytes. A trailing byte must not decode as a block
-    // once the primitives decoder and FFI leftover check are in place.
+    // Mainnet genesis is 285 bytes. A trailing byte must not decode as a block.
     let mut genesis = vec![
         0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -78,7 +77,5 @@ fn leftover_block_byte_is_rejected_when_decoder_checks() {
     assert_eq!(genesis.len(), 285);
     assert!(deserialize_block_with_witnesses(&genesis).is_ok());
     genesis.push(0x00);
-    // Current pinned decoder may still accept leftovers. The smoke only requires
-    // that decode does not panic. Contract tests later require rejection.
-    let _ = deserialize_block_with_witnesses(&genesis);
+    assert!(deserialize_block_with_witnesses(&genesis).is_err());
 }

@@ -239,6 +239,12 @@ pub unsafe extern "C" fn blvm_encode_p2p_frame(
                 "command must be printable ASCII without NUL bytes".to_string(),
             ));
         }
+        if !is_known_p2p_command(cmd) {
+            return Err((
+                BlvmStatus::BlvmProtocolInvalid,
+                format!("unknown P2P command: {cmd}"),
+            ));
+        }
         if payload_len > MAX_PROTOCOL_PAYLOAD {
             return Err((
                 BlvmStatus::BlvmProtocolInvalid,

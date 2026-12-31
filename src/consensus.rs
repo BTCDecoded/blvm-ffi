@@ -12,26 +12,35 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use blvm_consensus::bip_validation::check_bip90_network;
 use blvm_consensus::bip113::get_median_time_past;
+use blvm_consensus::block::calculate_script_flags_for_block_network;
 use blvm_consensus::block::{
     BlockValidationContext, DifficultyAncestor, SequencePrevMtp, StrictConnectInputs,
-    compute_block_tx_ids, connect_block, connect_block_ibd_with_undo,
+    block_header_hash, calculate_tx_id, compute_block_tx_ids, validate_block_header,
+    validate_prev_block_hash,
 };
 use blvm_consensus::economic::get_block_subsidy;
 use blvm_consensus::error::ConsensusError;
-use blvm_consensus::mempool::{
-    Mempool, MempoolResult, accept_to_memory_pool, is_final_tx, is_standard_tx,
-    relative_lock_unsatisfied,
-};
+use blvm_consensus::mempool::{is_final_tx, is_standard_tx, relative_lock_unsatisfied};
 use blvm_consensus::mining::calculate_merkle_root_from_tx_ids;
 use blvm_consensus::pow::{U256, check_proof_of_work, get_block_proof, next_required_bits};
-use blvm_consensus::reorganization::disconnect_block;
+use blvm_consensus::reorganization::{BlockUndoLog, disconnect_block};
+use blvm_consensus::script::verify_script_with_context;
 use blvm_consensus::serialization::block::{
     deserialize_block_header, deserialize_block_with_witnesses,
 };
-use blvm_consensus::serialization::transaction::deserialize_transaction_with_witness;
+use blvm_consensus::serialization::transaction::{
+    deserialize_transaction_with_witness, serialize_transaction_with_witness,
+};
+use blvm_consensus::serialization::varint::decode_varint;
 use blvm_consensus::transaction::{check_transaction, check_tx_inputs_with_utxos, is_coinbase};
-use blvm_consensus::types::{Block, Hash, Network, OutPoint, TimeContext, ValidationResult};
+use blvm_consensus::types::{
+    Bip54BoundaryTimestamps, Block, Hash, Network, OutPoint, TimeContext, TransactionOutput,
+    UtxoSet, ValidationResult, Witness,
+};
+use blvm_protocol::BitcoinProtocolEngine;
+use blvm_protocol::validation::ProtocolValidationContext;
 
 use crate::abi_core::{
     BlvmBuffer, BlvmStatus, borrowed_slice, borrowed_typed_slice, ffi_guard, write_out,
@@ -40,10 +49,10 @@ use crate::codec::{
     BlvmUtxoLookupBatchFn, decode_batch_utxo_response, decode_undo_log, encode_outpoint,
     encode_undo_log, encode_utxo_delta, fetch_utxos_via_callback,
 };
-use crate::protocol::network_id_to_consensus;
+use crate::protocol::{network_id_to_consensus, network_id_to_protocol};
 
 pub const BLVM_VERIFY_FLAG_STANDARD: u32 = 1 << 0;
-pub const BLVM_VERIFY_FLAG_FULL_SCRIPTS: u32 = 1 << 1;
+pub const BLVM_VERIFY_FLAG_INPUTS_ONLY: u32 = 1 << 1;
 
 /// Ancestor compact target `bits` and `timestamp` at a given `height`.
 #[repr(C)]
@@ -61,6 +70,14 @@ pub struct BlvmHeightBitsTime {
 pub struct BlvmHeightMtp {
     pub height: u64,
     pub mtp_unix: u64,
+}
+
+/// Optional BIP54 boundary timestamps for a connect at a retarget edge.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BlvmBip54Boundary {
+    pub timestamp_n_minus_1: u64,
+    pub timestamp_n_minus_2015: u64,
 }
 
 fn collect_block_unique_outpoints(block: &Block) -> Vec<OutPoint> {
@@ -95,6 +112,180 @@ fn collect_block_unique_outpoints(block: &Block) -> Vec<OutPoint> {
     unique
 }
 
+fn collect_block_spent_outpoints(block: &Block) -> Vec<OutPoint> {
+    let mut seen = HashSet::new();
+    let mut spent = Vec::new();
+    for tx in &block.transactions {
+        if is_coinbase(tx) {
+            continue;
+        }
+        for inp in &tx.inputs {
+            if seen.insert(inp.prevout) {
+                spent.push(inp.prevout);
+            }
+        }
+    }
+    spent
+}
+
+fn collect_block_created_outpoints(block: &Block) -> Vec<OutPoint> {
+    let tx_ids = compute_block_tx_ids(block);
+    let mut created = Vec::new();
+    for (tx, txid) in block.transactions.iter().zip(tx_ids.iter()) {
+        for vout in 0..tx.outputs.len() {
+            created.push(OutPoint {
+                hash: *txid,
+                index: vout as u32,
+            });
+        }
+    }
+    created
+}
+
+type BlockWitnesses = Vec<Vec<Witness>>;
+
+fn deserialize_block_exact(raw: &[u8]) -> Result<(Block, BlockWitnesses), (BlvmStatus, String)> {
+    let (block, witnesses) = deserialize_block_with_witnesses(raw).map_err(|e| {
+        (
+            BlvmStatus::BlvmMalformedInput,
+            format!("failed to deserialize block: {e}"),
+        )
+    })?;
+    if raw.len() < 80 {
+        return Err((
+            BlvmStatus::BlvmMalformedInput,
+            format!("block too short: {} bytes", raw.len()),
+        ));
+    }
+    let mut offset = 80usize;
+    let (tx_count, varint_len) = decode_varint(&raw[offset..]).map_err(|e| {
+        (
+            BlvmStatus::BlvmMalformedInput,
+            format!("failed to decode block transaction count: {e}"),
+        )
+    })?;
+    offset = offset.checked_add(varint_len).ok_or_else(|| {
+        (
+            BlvmStatus::BlvmMalformedInput,
+            "block cursor overflow".to_string(),
+        )
+    })?;
+    for _ in 0..tx_count {
+        let (_tx, _wit, consumed) =
+            deserialize_transaction_with_witness(&raw[offset..]).map_err(|e| {
+                (
+                    BlvmStatus::BlvmMalformedInput,
+                    format!("failed to deserialize block transaction: {e}"),
+                )
+            })?;
+        offset = offset.checked_add(consumed).ok_or_else(|| {
+            (
+                BlvmStatus::BlvmMalformedInput,
+                "block cursor overflow".to_string(),
+            )
+        })?;
+    }
+    if offset != raw.len() {
+        return Err((
+            BlvmStatus::BlvmMalformedInput,
+            format!(
+                "block has {} trailing bytes after byte {offset}",
+                raw.len().saturating_sub(offset)
+            ),
+        ));
+    }
+    Ok((block, witnesses))
+}
+
+fn require_spent_utxos(block: &Block, utxo_set: &UtxoSet) -> Result<(), (BlvmStatus, String)> {
+    let created: HashSet<OutPoint> = collect_block_created_outpoints(block).into_iter().collect();
+    for op in collect_block_spent_outpoints(block) {
+        if created.contains(&op) {
+            continue;
+        }
+        if !utxo_set.contains_key(&op) {
+            return Err((
+                BlvmStatus::BlvmMissingUtxo,
+                format!("missing UTXO for spent input {:?}:{}", op.hash, op.index),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn undo_matches_block(
+    block: &Block,
+    undo: &BlockUndoLog,
+    height: u64,
+) -> Result<(), (BlvmStatus, String)> {
+    let spent = collect_block_spent_outpoints(block);
+    let created = collect_block_created_outpoints(block);
+    let genesis_like = height == 0 && spent.is_empty() && undo.entries.is_empty();
+    if genesis_like {
+        return Ok(());
+    }
+
+    let mut undo_prev = HashSet::new();
+    let mut undo_new = HashSet::new();
+    let mut undo_ops = HashSet::new();
+    for entry in &undo.entries {
+        if !undo_ops.insert(entry.outpoint) {
+            return Err((
+                BlvmStatus::BlvmMalformedInput,
+                "undo log repeats an outpoint".to_string(),
+            ));
+        }
+        if entry.previous_utxo.is_some() {
+            undo_prev.insert(entry.outpoint);
+        }
+        if entry.new_utxo.is_some() {
+            undo_new.insert(entry.outpoint);
+        }
+    }
+
+    let allowed: HashSet<OutPoint> = spent.iter().chain(created.iter()).copied().collect();
+    for op in &undo_ops {
+        if !allowed.contains(op) {
+            return Err((
+                BlvmStatus::BlvmConsensusInvalid,
+                "undo log contains an outpoint that this block neither spends nor creates"
+                    .to_string(),
+            ));
+        }
+    }
+    for op in &spent {
+        if !undo_prev.contains(op) {
+            return Err((
+                BlvmStatus::BlvmConsensusInvalid,
+                "undo log does not restore every coin spent by this block".to_string(),
+            ));
+        }
+    }
+    for op in &created {
+        if !undo_new.contains(op) {
+            return Err((
+                BlvmStatus::BlvmConsensusInvalid,
+                "undo log does not record every coin created by this block".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn encode_connect_delta(
+    undo: &BlockUndoLog,
+    new_utxos: &UtxoSet,
+) -> Result<Vec<u8>, (BlvmStatus, String)> {
+    let mut seen = HashSet::with_capacity(undo.entries.len());
+    let mut ordered_ops = Vec::with_capacity(undo.entries.len());
+    for entry in undo.entries.iter().rev() {
+        if seen.insert(entry.outpoint) {
+            ordered_ops.push(entry.outpoint);
+        }
+    }
+    encode_utxo_delta(&ordered_ops, new_utxos)
+}
+
 fn map_consensus_err(label: &str, e: ConsensusError) -> (BlvmStatus, String) {
     match e {
         ConsensusError::ContextUnavailable(msg) => {
@@ -103,6 +294,134 @@ fn map_consensus_err(label: &str, e: ConsensusError) -> (BlvmStatus, String) {
         other => (
             BlvmStatus::BlvmConsensusInvalid,
             format!("{label}: {other}"),
+        ),
+    }
+}
+
+fn require_verify_mtp(tip_height: u64, mtp_unix: u64) -> Result<u64, (BlvmStatus, String)> {
+    if tip_height > 0 && mtp_unix == 0 {
+        return Err((
+            BlvmStatus::BlvmInvalidArg,
+            "mtp_unix must be nonzero when tip_height > 0".to_string(),
+        ));
+    }
+    Ok(mtp_unix)
+}
+
+fn verify_prev_mtp_slice(
+    tx: &blvm_consensus::types::Transaction,
+    utxo_set: &UtxoSet,
+    prev_mtps: &[BlvmHeightMtp],
+) -> Option<Vec<i64>> {
+    if prev_mtps.is_empty() {
+        return None;
+    }
+    let mut map = HashMap::with_capacity(prev_mtps.len());
+    for m in prev_mtps {
+        map.insert(m.height, m.mtp_unix);
+    }
+    let mut out = Vec::with_capacity(tx.inputs.len());
+    for inp in &tx.inputs {
+        let coin_height = utxo_set.get(&inp.prevout).map(|u| u.height).unwrap_or(0);
+        match map.get(&coin_height) {
+            Some(mtp) => out.push(*mtp as i64),
+            None => out.push(-1),
+        }
+    }
+    Some(out)
+}
+
+fn parse_bip54_boundary(
+    ptr: *const BlvmBip54Boundary,
+) -> Result<Option<Bip54BoundaryTimestamps>, (BlvmStatus, String)> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    let boundary = unsafe { &*ptr };
+    Ok(Some(Bip54BoundaryTimestamps {
+        timestamp_n_minus_1: boundary.timestamp_n_minus_1,
+        timestamp_n_minus_2015: boundary.timestamp_n_minus_2015,
+    }))
+}
+
+fn verify_tx_scripts(
+    tx: &blvm_consensus::types::Transaction,
+    witnesses: &[Witness],
+    utxo_set: &UtxoSet,
+    tip_height: u64,
+    network: Network,
+) -> Result<(), (BlvmStatus, String)> {
+    let has_witness = witnesses.iter().any(|w| !w.is_empty());
+    let flags = calculate_script_flags_for_block_network(tx, has_witness, tip_height, network);
+    let mut prevouts = Vec::with_capacity(tx.inputs.len());
+    for inp in &tx.inputs {
+        let utxo = utxo_set.get(&inp.prevout).ok_or_else(|| {
+            (
+                BlvmStatus::BlvmMissingUtxo,
+                format!(
+                    "missing UTXO for input {:?}:{}",
+                    inp.prevout.hash, inp.prevout.index
+                ),
+            )
+        })?;
+        prevouts.push(TransactionOutput {
+            value: utxo.value,
+            script_pubkey: utxo.script_pubkey.to_vec(),
+        });
+    }
+    for (i, inp) in tx.inputs.iter().enumerate() {
+        let utxo = &prevouts[i];
+        let witness = witnesses.get(i);
+        let ok = verify_script_with_context(
+            &inp.script_sig,
+            utxo.script_pubkey.as_ref(),
+            witness,
+            flags,
+            tx,
+            i,
+            &prevouts,
+            Some(tip_height),
+            network,
+        )
+        .map_err(|e| {
+            (
+                BlvmStatus::BlvmConsensusInvalid,
+                format!("script verification error at input {i}: {e}"),
+            )
+        })?;
+        if !ok {
+            return Err((
+                BlvmStatus::BlvmConsensusInvalid,
+                format!("Invalid script at input {i}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn map_protocol_connect_err(e: blvm_protocol::ProtocolError) -> (BlvmStatus, String) {
+    match e {
+        blvm_protocol::ProtocolError::Consensus(ConsensusError::ContextUnavailable(msg)) => (
+            BlvmStatus::BlvmCallbackFailed,
+            format!("strict connect context unavailable: {msg}"),
+        ),
+        blvm_protocol::ProtocolError::Consensus(ConsensusError::BlockValidation(msg)) => (
+            BlvmStatus::BlvmInvalidArg,
+            format!("invalid strict context: {msg}"),
+        ),
+        blvm_protocol::ProtocolError::Validation(msg)
+            if msg.contains("network_time")
+                || msg.contains("median_time_past")
+                || msg.contains("bip54") =>
+        {
+            (
+                BlvmStatus::BlvmInvalidArg,
+                format!("invalid strict context: {msg}"),
+            )
+        }
+        other => (
+            BlvmStatus::BlvmConsensusInvalid,
+            format!("validate_and_connect_block_strict_with_undo: {other}"),
         ),
     }
 }
@@ -117,6 +436,7 @@ fn build_validated_block_context(
     network_time_unix: u64,
     ancestors: &[BlvmHeightBitsTime],
     prev_mtps: &[BlvmHeightMtp],
+    bip54_boundary: Option<Bip54BoundaryTimestamps>,
 ) -> Result<BlockValidationContext, (BlvmStatus, String)> {
     if height > 0 {
         let prev_slice =
@@ -157,7 +477,7 @@ fn build_validated_block_context(
         bip34_hash_matches: false,
         signet_challenge: None,
         bip54_activation_override: None,
-        bip54_boundary: None,
+        bip54_boundary,
     };
 
     BlockValidationContext::strict(inputs).map_err(|e| match e {
@@ -408,12 +728,16 @@ pub unsafe extern "C" fn blvm_verify_tx_inputs(
     tip_height: u64,
     mtp_unix: u64,
     network_time_unix: u64,
+    prev_mtps_ptr: *const BlvmHeightMtp,
+    prev_mtp_count: usize,
     flags: u32,
     out_fee_sats: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
         let network: Network = network_id_to_consensus(network_id)?;
         let raw = unsafe { borrowed_slice(tx_ptr, tx_len, "tx")? };
+        let prev_mtps =
+            unsafe { borrowed_typed_slice(prev_mtps_ptr, prev_mtp_count, "prev_mtps")? };
         let (tx, witnesses, consumed) = deserialize_transaction_with_witness(raw).map_err(|e| {
             (
                 BlvmStatus::BlvmMalformedInput,
@@ -474,11 +798,8 @@ pub unsafe extern "C" fn blvm_verify_tx_inputs(
             }
         }
 
-        let lock_time_ref = if mtp_unix > 0 {
-            mtp_unix
-        } else {
-            network_time_unix
-        };
+        let _ = network_time_unix;
+        let lock_time_ref = require_verify_mtp(tip_height, mtp_unix)?;
         if !is_final_tx(&tx, tip_height, lock_time_ref) {
             return Err((
                 BlvmStatus::BlvmConsensusInvalid,
@@ -501,55 +822,111 @@ pub unsafe extern "C" fn blvm_verify_tx_inputs(
                 format!("negative transaction fee: {fee}"),
             ));
         }
-        let rel_unsat =
-            relative_lock_unsatisfied(&tx, &utxo_set, tip_height, lock_time_ref, None, network)
-                .map_err(|e| {
-                    (
-                        BlvmStatus::BlvmConsensusInvalid,
-                        format!("relative locktime check failed: {e}"),
-                    )
-                })?;
+        let mtp_vec = verify_prev_mtp_slice(&tx, &utxo_set, prev_mtps);
+        let rel_unsat = relative_lock_unsatisfied(
+            &tx,
+            &utxo_set,
+            tip_height,
+            lock_time_ref,
+            mtp_vec.as_deref(),
+            network,
+        )
+        .map_err(|e| {
+            (
+                BlvmStatus::BlvmConsensusInvalid,
+                format!("relative locktime check failed: {e}"),
+            )
+        })?;
         if rel_unsat {
             return Err((
                 BlvmStatus::BlvmConsensusInvalid,
                 "BIP68/112 relative locktime unsatisfied".to_string(),
             ));
         }
-        if (flags & BLVM_VERIFY_FLAG_FULL_SCRIPTS) != 0 {
-            let mempool = Mempool::new();
-            let time_ctx = if mtp_unix > 0 || network_time_unix > 0 {
-                Some(TimeContext {
-                    network_time: network_time_unix,
-                    median_time_past: mtp_unix,
-                })
-            } else {
-                None
-            };
-            let wit_opt = if witnesses.is_empty() {
-                None
-            } else {
-                Some(witnesses.as_slice())
-            };
-            match accept_to_memory_pool(
-                &tx, wit_opt, &utxo_set, &mempool, tip_height, time_ctx, network, None,
-            ) {
-                Ok(MempoolResult::Accepted) => {}
-                Ok(MempoolResult::Rejected(reason)) => {
-                    return Err((BlvmStatus::BlvmPolicyRejected, reason));
-                }
-                Err(e) => {
-                    return Err((
-                        BlvmStatus::BlvmConsensusInvalid,
-                        format!("accept_to_memory_pool error: {e}"),
-                    ));
-                }
-            }
+        if (flags & BLVM_VERIFY_FLAG_INPUTS_ONLY) == 0 {
+            verify_tx_scripts(&tx, &witnesses, &utxo_set, tip_height, network)?;
         }
         if !out_fee_sats.is_null() {
             unsafe { write_out(out_fee_sats, fee as u64, "out_fee_sats")? };
         }
         Ok(BlvmStatus::BlvmOk as i32)
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn connect_decoded_block(
+    network_id: u32,
+    block: &Block,
+    witnesses: &[Vec<blvm_consensus::types::Witness>],
+    utxo_set: UtxoSet,
+    height: u64,
+    expected_prev_hash32: *const u8,
+    mtp_unix: u64,
+    network_time_unix: u64,
+    ancestors: &[BlvmHeightBitsTime],
+    prev_mtps: &[BlvmHeightMtp],
+    bip54_boundary: Option<Bip54BoundaryTimestamps>,
+) -> Result<(Vec<u8>, Vec<u8>), (BlvmStatus, String)> {
+    let network = network_id_to_consensus(network_id)?;
+    let _validated = build_validated_block_context(
+        network,
+        block,
+        height,
+        expected_prev_hash32,
+        mtp_unix,
+        network_time_unix,
+        ancestors,
+        prev_mtps,
+        bip54_boundary,
+    )?;
+    require_spent_utxos(block, &utxo_set)?;
+
+    let mut anc_map: HashMap<u64, (u64, u64)> = HashMap::with_capacity(ancestors.len());
+    for a in ancestors {
+        anc_map.insert(a.height, (u64::from(a.bits), a.timestamp));
+    }
+    let anc_fn: DifficultyAncestor = Arc::new(move |h: u64| anc_map.get(&h).copied());
+    let mut mtp_map: HashMap<u64, u64> = HashMap::with_capacity(prev_mtps.len());
+    for m in prev_mtps {
+        mtp_map.insert(m.height, m.mtp_unix);
+    }
+    let mtp_fn: SequencePrevMtp = Arc::new(move |h: u64| mtp_map.get(&h).copied());
+
+    let pv = network_id_to_protocol(network_id)?;
+    let engine = BitcoinProtocolEngine::new(pv).map_err(|e| {
+        (
+            BlvmStatus::BlvmInvalidArg,
+            format!("protocol engine init failed: {e}"),
+        )
+    })?;
+    let mut proto_ctx = ProtocolValidationContext::new(pv, height).map_err(|e| {
+        (
+            BlvmStatus::BlvmInvalidArg,
+            format!("protocol context init failed: {e}"),
+        )
+    })?;
+    proto_ctx.network_time = network_time_unix;
+    proto_ctx.median_time_past = mtp_unix;
+
+    let (result, new_utxos, undo_log) = engine
+        .validate_and_connect_block_strict_with_undo(
+            block,
+            witnesses,
+            &utxo_set,
+            height,
+            &proto_ctx,
+            anc_fn,
+            mtp_fn,
+            bip54_boundary,
+            None,
+        )
+        .map_err(map_protocol_connect_err)?;
+    if let ValidationResult::Invalid(reason) = result {
+        return Err((BlvmStatus::BlvmConsensusInvalid, reason));
+    }
+    let undo_bytes = encode_undo_log(&undo_log)?;
+    let delta_bytes = encode_connect_delta(&undo_log, &new_utxos)?;
+    Ok((undo_bytes, delta_bytes))
 }
 
 /// Validate and connect a full serialized Bitcoin block with full
@@ -572,68 +949,52 @@ pub unsafe extern "C" fn blvm_connect_block(
     ancestor_count: usize,
     prev_mtps_ptr: *const BlvmHeightMtp,
     prev_mtp_count: usize,
-    skip_scripts: bool,
+    bip54_boundary: *const BlvmBip54Boundary,
     out_undo_buf: *mut BlvmBuffer,
+    out_delta_buf: *mut BlvmBuffer,
 ) -> i32 {
     ffi_guard(|| {
-        if out_undo_buf.is_null() {
+        if out_undo_buf.is_null() || out_delta_buf.is_null() {
             return Err((
                 BlvmStatus::BlvmInvalidArg,
-                "output pointer out_undo_buf is null".to_string(),
+                "output pointers out_undo_buf and out_delta_buf must be non-null".to_string(),
             ));
         }
-        let network = network_id_to_consensus(network_id)?;
         let raw = unsafe { borrowed_slice(block_ptr, block_len, "block")? };
         let ancestors =
             unsafe { borrowed_typed_slice(ancestors_ptr, ancestor_count, "ancestors")? };
         let prev_mtps =
             unsafe { borrowed_typed_slice(prev_mtps_ptr, prev_mtp_count, "prev_mtps")? };
+        let bip54 = parse_bip54_boundary(bip54_boundary)?;
 
-        let (block, witnesses) = deserialize_block_with_witnesses(raw).map_err(|e| {
-            (
-                BlvmStatus::BlvmMalformedInput,
-                format!("failed to deserialize block: {e}"),
-            )
-        })?;
-        let context = build_validated_block_context(
-            network,
+        let (block, witnesses) = deserialize_block_exact(raw)?;
+        let outpoints = collect_block_unique_outpoints(&block);
+        let utxo_set = unsafe { fetch_utxos_via_callback(&outpoints, lookup_ctx, lookup_cb)? };
+        let (undo_bytes, delta_bytes) = connect_decoded_block(
+            network_id,
             &block,
+            &witnesses,
+            utxo_set,
             height,
             expected_prev_hash32,
             mtp_unix,
             network_time_unix,
             ancestors,
             prev_mtps,
+            bip54,
         )?;
-
-        let outpoints = collect_block_unique_outpoints(&block);
-        let utxo_set = unsafe { fetch_utxos_via_callback(&outpoints, lookup_ctx, lookup_cb)? };
-
-        let (result, undo_log) = if skip_scripts {
-            let (res, _new_utxos, _txids, _delta, undo) = connect_block_ibd_with_undo(
-                &block, &witnesses, utxo_set, height, &context, None, None, None, None, None, None,
-                true, true,
-            )
-            .map_err(|e| map_consensus_err("connect_block_ibd_with_undo error", e))?;
-            (res, undo)
-        } else {
-            let (res, _new_utxos, undo) =
-                connect_block(&block, &witnesses, utxo_set, height, &context)
-                    .map_err(|e| map_consensus_err("connect_block error", e))?;
-            (res, undo)
-        };
-        if let ValidationResult::Invalid(reason) = result {
-            return Err((BlvmStatus::BlvmConsensusInvalid, reason));
-        }
-
-        let undo_bytes = encode_undo_log(&undo_log)?;
         unsafe {
             write_out(
                 out_undo_buf,
                 BlvmBuffer::from_vec(undo_bytes),
                 "out_undo_buf",
-            )?
-        };
+            )?;
+            write_out(
+                out_delta_buf,
+                BlvmBuffer::from_vec(delta_bytes),
+                "out_delta_buf",
+            )?;
+        }
         Ok(BlvmStatus::BlvmOk as i32)
     })
 }
@@ -751,12 +1112,7 @@ pub unsafe extern "C" fn blvm_collect_block_outpoints(
             ));
         }
         let raw = unsafe { borrowed_slice(block_ptr, block_len, "block")? };
-        let (block, _witnesses) = deserialize_block_with_witnesses(raw).map_err(|e| {
-            (
-                BlvmStatus::BlvmMalformedInput,
-                format!("failed to deserialize block: {e}"),
-            )
-        })?;
+        let (block, _witnesses) = deserialize_block_exact(raw)?;
         let unique = collect_block_unique_outpoints(&block);
         let mut out = Vec::with_capacity(unique.len() * crate::codec::BLVM_OUTPOINT_ENCODED_LEN);
         for op in &unique {
@@ -787,6 +1143,8 @@ pub unsafe extern "C" fn blvm_verify_tx_inputs_with_utxos(
     tip_height: u64,
     mtp_unix: u64,
     network_time_unix: u64,
+    prev_mtps_ptr: *const BlvmHeightMtp,
+    prev_mtp_count: usize,
     flags: u32,
     out_fee_sats: *mut u64,
 ) -> i32 {
@@ -794,6 +1152,8 @@ pub unsafe extern "C" fn blvm_verify_tx_inputs_with_utxos(
         let network: Network = network_id_to_consensus(network_id)?;
         let raw = unsafe { borrowed_slice(tx_ptr, tx_len, "tx")? };
         let utxos_raw = unsafe { borrowed_slice(utxos_ptr, utxos_len, "utxos")? };
+        let prev_mtps =
+            unsafe { borrowed_typed_slice(prev_mtps_ptr, prev_mtp_count, "prev_mtps")? };
         let (tx, witnesses, consumed) = deserialize_transaction_with_witness(raw).map_err(|e| {
             (
                 BlvmStatus::BlvmMalformedInput,
@@ -862,11 +1222,8 @@ pub unsafe extern "C" fn blvm_verify_tx_inputs_with_utxos(
             }
         }
 
-        let lock_time_ref = if mtp_unix > 0 {
-            mtp_unix
-        } else {
-            network_time_unix
-        };
+        let _ = network_time_unix;
+        let lock_time_ref = require_verify_mtp(tip_height, mtp_unix)?;
         if !is_final_tx(&tx, tip_height, lock_time_ref) {
             return Err((
                 BlvmStatus::BlvmConsensusInvalid,
@@ -889,49 +1246,29 @@ pub unsafe extern "C" fn blvm_verify_tx_inputs_with_utxos(
                 format!("negative transaction fee: {fee}"),
             ));
         }
-        let rel_unsat =
-            relative_lock_unsatisfied(&tx, &utxo_set, tip_height, lock_time_ref, None, network)
-                .map_err(|e| {
-                    (
-                        BlvmStatus::BlvmConsensusInvalid,
-                        format!("relative locktime check failed: {e}"),
-                    )
-                })?;
+        let mtp_vec = verify_prev_mtp_slice(&tx, &utxo_set, prev_mtps);
+        let rel_unsat = relative_lock_unsatisfied(
+            &tx,
+            &utxo_set,
+            tip_height,
+            lock_time_ref,
+            mtp_vec.as_deref(),
+            network,
+        )
+        .map_err(|e| {
+            (
+                BlvmStatus::BlvmConsensusInvalid,
+                format!("relative locktime check failed: {e}"),
+            )
+        })?;
         if rel_unsat {
             return Err((
                 BlvmStatus::BlvmConsensusInvalid,
                 "BIP68/112 relative locktime unsatisfied".to_string(),
             ));
         }
-        if (flags & BLVM_VERIFY_FLAG_FULL_SCRIPTS) != 0 {
-            let mempool = Mempool::new();
-            let time_ctx = if mtp_unix > 0 || network_time_unix > 0 {
-                Some(TimeContext {
-                    network_time: network_time_unix,
-                    median_time_past: mtp_unix,
-                })
-            } else {
-                None
-            };
-            let wit_opt = if witnesses.is_empty() {
-                None
-            } else {
-                Some(witnesses.as_slice())
-            };
-            match accept_to_memory_pool(
-                &tx, wit_opt, &utxo_set, &mempool, tip_height, time_ctx, network, None,
-            ) {
-                Ok(MempoolResult::Accepted) => {}
-                Ok(MempoolResult::Rejected(reason)) => {
-                    return Err((BlvmStatus::BlvmPolicyRejected, reason));
-                }
-                Err(e) => {
-                    return Err((
-                        BlvmStatus::BlvmConsensusInvalid,
-                        format!("accept_to_memory_pool error: {e}"),
-                    ));
-                }
-            }
+        if (flags & BLVM_VERIFY_FLAG_INPUTS_ONLY) == 0 {
+            verify_tx_scripts(&tx, &witnesses, &utxo_set, tip_height, network)?;
         }
         if !out_fee_sats.is_null() {
             unsafe { write_out(out_fee_sats, fee as u64, "out_fee_sats")? };
@@ -960,71 +1297,56 @@ pub unsafe extern "C" fn blvm_connect_block_with_utxos(
     ancestor_count: usize,
     prev_mtps_ptr: *const BlvmHeightMtp,
     prev_mtp_count: usize,
-    skip_scripts: bool,
+    bip54_boundary: *const BlvmBip54Boundary,
     out_undo_buf: *mut BlvmBuffer,
+    out_delta_buf: *mut BlvmBuffer,
 ) -> i32 {
     ffi_guard(|| {
-        if out_undo_buf.is_null() {
+        if out_undo_buf.is_null() || out_delta_buf.is_null() {
             return Err((
                 BlvmStatus::BlvmInvalidArg,
-                "output pointer out_undo_buf is null".to_string(),
+                "output pointers out_undo_buf and out_delta_buf must be non-null".to_string(),
             ));
         }
-        let network = network_id_to_consensus(network_id)?;
         let raw = unsafe { borrowed_slice(block_ptr, block_len, "block")? };
         let utxos_raw = unsafe { borrowed_slice(utxos_ptr, utxos_len, "utxos")? };
         let ancestors =
             unsafe { borrowed_typed_slice(ancestors_ptr, ancestor_count, "ancestors")? };
         let prev_mtps =
             unsafe { borrowed_typed_slice(prev_mtps_ptr, prev_mtp_count, "prev_mtps")? };
+        let bip54 = parse_bip54_boundary(bip54_boundary)?;
 
-        let (block, witnesses) = deserialize_block_with_witnesses(raw).map_err(|e| {
-            (
-                BlvmStatus::BlvmMalformedInput,
-                format!("failed to deserialize block: {e}"),
-            )
-        })?;
-        let context = build_validated_block_context(
-            network,
+        let (block, witnesses) = deserialize_block_exact(raw)?;
+        let outpoints = collect_block_unique_outpoints(&block);
+        let mut utxo_set = UtxoSet::default();
+        if !outpoints.is_empty() {
+            decode_batch_utxo_response(&outpoints, utxos_raw, &mut utxo_set)?;
+        }
+        let (undo_bytes, delta_bytes) = connect_decoded_block(
+            network_id,
             &block,
+            &witnesses,
+            utxo_set,
             height,
             expected_prev_hash32,
             mtp_unix,
             network_time_unix,
             ancestors,
             prev_mtps,
+            bip54,
         )?;
-
-        let outpoints = collect_block_unique_outpoints(&block);
-        let mut utxo_set = blvm_consensus::types::UtxoSet::default();
-        if !outpoints.is_empty() {
-            decode_batch_utxo_response(&outpoints, utxos_raw, &mut utxo_set)?;
-        }
-
-        let (result, undo_log) = if skip_scripts {
-            let (res, _new_utxos, _txids, _delta, undo) = connect_block_ibd_with_undo(
-                &block, &witnesses, utxo_set, height, &context, None, None, None, None, None, None,
-                true, true,
-            )
-            .map_err(|e| map_consensus_err("connect_block_ibd_with_undo error", e))?;
-            (res, undo)
-        } else {
-            let (res, _new_utxos, undo) =
-                connect_block(&block, &witnesses, utxo_set, height, &context)
-                    .map_err(|e| map_consensus_err("connect_block error", e))?;
-            (res, undo)
-        };
-        if let ValidationResult::Invalid(reason) = result {
-            return Err((BlvmStatus::BlvmConsensusInvalid, reason));
-        }
-        let undo_bytes = encode_undo_log(&undo_log)?;
         unsafe {
             write_out(
                 out_undo_buf,
                 BlvmBuffer::from_vec(undo_bytes),
                 "out_undo_buf",
-            )?
-        };
+            )?;
+            write_out(
+                out_delta_buf,
+                BlvmBuffer::from_vec(delta_bytes),
+                "out_delta_buf",
+            )?;
+        }
         Ok(BlvmStatus::BlvmOk as i32)
     })
 }
@@ -1039,8 +1361,7 @@ pub unsafe extern "C" fn blvm_connect_block_with_utxos(
 ///   - `count` entries of `(outpoint[36], action: u8, [coin])` where
 ///     `action == 0` means remove and `action == 1` means restore.
 ///
-/// Note: as documented upstream, `undo_log` must match `block`; `disconnect_block`
-/// applies the undo log as given without re-checking that it belongs to `block`.
+/// FFI rejects an undo log whose outpoints do not match this block's spends and creates.
 ///
 /// # Safety
 /// Pointer parameters must be valid for reads/writes of their documented sizes.
@@ -1063,13 +1384,9 @@ pub unsafe extern "C" fn blvm_disconnect_block(
         let block_raw = unsafe { borrowed_slice(block_ptr, block_len, "block")? };
         let undo_raw = unsafe { borrowed_slice(undo_ptr, undo_len, "undo")? };
 
-        let (block, _witnesses) = deserialize_block_with_witnesses(block_raw).map_err(|e| {
-            (
-                BlvmStatus::BlvmMalformedInput,
-                format!("failed to deserialize block: {e}"),
-            )
-        })?;
+        let (block, _witnesses) = deserialize_block_exact(block_raw)?;
         let undo_log = decode_undo_log(undo_raw)?;
+        undo_matches_block(&block, &undo_log, height)?;
 
         // Seed the working set with the coins created by this block (post-block state)
         // and collect unique outpoints in deterministic order for the output delta.
@@ -1097,5 +1414,295 @@ pub unsafe extern "C" fn blvm_disconnect_block(
             )?
         };
         Ok(BlvmStatus::BlvmOk as i32)
+    })
+}
+
+/// Hash an 80-byte block header. Output is internal byte order.
+///
+/// # Safety
+/// `header_ptr` must be valid for `header_len` bytes; `out_hash32` for 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn blvm_block_header_hash(
+    header_ptr: *const u8,
+    header_len: usize,
+    out_hash32: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_hash32.is_null() {
+            return Err((
+                BlvmStatus::BlvmInvalidArg,
+                "output pointer out_hash32 is null".to_string(),
+            ));
+        }
+        let bytes = unsafe { borrowed_slice(header_ptr, header_len, "header")? };
+        if bytes.len() != 80 {
+            return Err((
+                BlvmStatus::BlvmMalformedInput,
+                format!("block header must be 80 bytes, got {}", bytes.len()),
+            ));
+        }
+        let header = deserialize_block_header(bytes).map_err(|e| {
+            (
+                BlvmStatus::BlvmMalformedInput,
+                format!("failed to deserialize block header: {e}"),
+            )
+        })?;
+        let hash = block_header_hash(&header);
+        unsafe {
+            std::ptr::copy_nonoverlapping(hash.as_ptr(), out_hash32, 32);
+        }
+        Ok(BlvmStatus::BlvmOk as i32)
+    })
+}
+
+/// Compute the txid of a serialized transaction. Trailing bytes are rejected.
+///
+/// # Safety
+/// `tx_ptr` must be valid for `tx_len` bytes; `out_hash32` for 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn blvm_tx_id(tx_ptr: *const u8, tx_len: usize, out_hash32: *mut u8) -> i32 {
+    ffi_guard(|| {
+        if out_hash32.is_null() {
+            return Err((
+                BlvmStatus::BlvmInvalidArg,
+                "output pointer out_hash32 is null".to_string(),
+            ));
+        }
+        let raw = unsafe { borrowed_slice(tx_ptr, tx_len, "tx")? };
+        let (tx, _witnesses, consumed) =
+            deserialize_transaction_with_witness(raw).map_err(|e| {
+                (
+                    BlvmStatus::BlvmMalformedInput,
+                    format!("failed to deserialize transaction: {e}"),
+                )
+            })?;
+        if consumed != raw.len() {
+            return Err((
+                BlvmStatus::BlvmMalformedInput,
+                format!("transaction has {} trailing bytes", raw.len() - consumed),
+            ));
+        }
+        let txid = calculate_tx_id(&tx);
+        unsafe {
+            std::ptr::copy_nonoverlapping(txid.as_ptr(), out_hash32, 32);
+        }
+        Ok(BlvmStatus::BlvmOk as i32)
+    })
+}
+
+/// Compute the BIP141 wtxid of a serialized transaction. Coinbase returns 32 zero bytes.
+///
+/// # Safety
+/// `tx_ptr` must be valid for `tx_len` bytes; `out_hash32` for 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn blvm_wtx_id(tx_ptr: *const u8, tx_len: usize, out_hash32: *mut u8) -> i32 {
+    ffi_guard(|| {
+        if out_hash32.is_null() {
+            return Err((
+                BlvmStatus::BlvmInvalidArg,
+                "output pointer out_hash32 is null".to_string(),
+            ));
+        }
+        let raw = unsafe { borrowed_slice(tx_ptr, tx_len, "tx")? };
+        let (tx, witnesses, consumed) = deserialize_transaction_with_witness(raw).map_err(|e| {
+            (
+                BlvmStatus::BlvmMalformedInput,
+                format!("failed to deserialize transaction: {e}"),
+            )
+        })?;
+        if consumed != raw.len() {
+            return Err((
+                BlvmStatus::BlvmMalformedInput,
+                format!("transaction has {} trailing bytes", raw.len() - consumed),
+            ));
+        }
+        let hash = if is_coinbase(&tx) {
+            [0u8; 32]
+        } else {
+            let has_witness =
+                witnesses.len() == tx.inputs.len() && witnesses.iter().any(|w| !w.is_empty());
+            if has_witness {
+                let serialized =
+                    serialize_transaction_with_witness(&tx, &witnesses).map_err(|e| {
+                        (
+                            BlvmStatus::BlvmMalformedInput,
+                            format!("failed to serialize witness transaction: {e}"),
+                        )
+                    })?;
+                blvm_consensus::crypto::hash256(&serialized)
+            } else {
+                calculate_tx_id(&tx)
+            }
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(hash.as_ptr(), out_hash32, 32);
+        }
+        Ok(BlvmStatus::BlvmOk as i32)
+    })
+}
+
+/// Check `child.prev_block_hash == BlockHeaderHash(parent)`.
+///
+/// # Safety
+/// Both header pointers must be valid for 80 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn blvm_validate_prev_block_hash(
+    child_ptr: *const u8,
+    child_len: usize,
+    parent_ptr: *const u8,
+    parent_len: usize,
+) -> i32 {
+    ffi_guard(|| {
+        let child_bytes = unsafe { borrowed_slice(child_ptr, child_len, "child_header")? };
+        let parent_bytes = unsafe { borrowed_slice(parent_ptr, parent_len, "parent_header")? };
+        if child_bytes.len() != 80 || parent_bytes.len() != 80 {
+            return Err((
+                BlvmStatus::BlvmMalformedInput,
+                "child and parent headers must each be 80 bytes".to_string(),
+            ));
+        }
+        let child = deserialize_block_header(child_bytes).map_err(|e| {
+            (
+                BlvmStatus::BlvmMalformedInput,
+                format!("failed to deserialize child header: {e}"),
+            )
+        })?;
+        let parent = deserialize_block_header(parent_bytes).map_err(|e| {
+            (
+                BlvmStatus::BlvmMalformedInput,
+                format!("failed to deserialize parent header: {e}"),
+            )
+        })?;
+        if validate_prev_block_hash(&child, &parent) {
+            Ok(BlvmStatus::BlvmOk as i32)
+        } else {
+            Err((
+                BlvmStatus::BlvmConsensusInvalid,
+                "child prev_block_hash does not match parent header hash".to_string(),
+            ))
+        }
+    })
+}
+
+/// Full header verdict: `validate_block_header`, BIP90, required bits, and PoW.
+/// Parent linkage is a separate call.
+///
+/// # Safety
+/// `header_ptr` must be 80 bytes; `ancestors_ptr` must hold `ancestor_count` records.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn blvm_validate_block_header(
+    network_id: u32,
+    header_ptr: *const u8,
+    header_len: usize,
+    height: u64,
+    mtp_unix: u64,
+    network_time_unix: u64,
+    ancestors_ptr: *const BlvmHeightBitsTime,
+    ancestor_count: usize,
+) -> i32 {
+    ffi_guard(|| {
+        let network = network_id_to_consensus(network_id)?;
+        if network_time_unix == 0 {
+            return Err((
+                BlvmStatus::BlvmInvalidArg,
+                "network_time_unix must be nonzero".to_string(),
+            ));
+        }
+        if height > 0 && mtp_unix == 0 {
+            return Err((
+                BlvmStatus::BlvmInvalidArg,
+                "mtp_unix must be nonzero above height 0".to_string(),
+            ));
+        }
+        let bytes = unsafe { borrowed_slice(header_ptr, header_len, "header")? };
+        if bytes.len() != 80 {
+            return Err((
+                BlvmStatus::BlvmMalformedInput,
+                format!("block header must be 80 bytes, got {}", bytes.len()),
+            ));
+        }
+        let header = deserialize_block_header(bytes).map_err(|e| {
+            (
+                BlvmStatus::BlvmMalformedInput,
+                format!("failed to deserialize block header: {e}"),
+            )
+        })?;
+        let time_ctx = TimeContext {
+            network_time: network_time_unix,
+            median_time_past: mtp_unix,
+        };
+        match validate_block_header(&header, Some(&time_ctx)) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err((
+                    BlvmStatus::BlvmConsensusInvalid,
+                    "block header failed structural or time checks".to_string(),
+                ));
+            }
+            Err(e) => {
+                return Err((
+                    BlvmStatus::BlvmConsensusInvalid,
+                    format!("validate_block_header error: {e}"),
+                ));
+            }
+        }
+        match check_bip90_network(header.version, height, network) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err((
+                    BlvmStatus::BlvmConsensusInvalid,
+                    "block header version fails BIP90".to_string(),
+                ));
+            }
+            Err(e) => {
+                return Err((
+                    BlvmStatus::BlvmConsensusInvalid,
+                    format!("BIP90 check error: {e}"),
+                ));
+            }
+        }
+        let ancestors =
+            unsafe { borrowed_typed_slice(ancestors_ptr, ancestor_count, "ancestors")? };
+        if height > 0 && ancestors.is_empty() {
+            return Err((
+                BlvmStatus::BlvmInvalidArg,
+                "ancestors must be non-empty for height > 0".to_string(),
+            ));
+        }
+        let mut map: HashMap<u64, (u64, u64)> = HashMap::with_capacity(ancestors.len());
+        for a in ancestors {
+            map.insert(a.height, (u64::from(a.bits), a.timestamp));
+        }
+        let bits_opt =
+            next_required_bits(network, height, header.timestamp, &|h| map.get(&h).copied())
+                .map_err(|e| {
+                    (
+                        BlvmStatus::BlvmConsensusInvalid,
+                        format!("next_required_bits failed: {e}"),
+                    )
+                })?;
+        // Height 0 has no parent; connect skips the bits equality check then.
+        if let Some(required) = bits_opt {
+            if header.bits != required {
+                return Err((
+                    BlvmStatus::BlvmConsensusInvalid,
+                    format!(
+                        "header bits 0x{:08x} do not equal required bits 0x{required:08x}",
+                        header.bits
+                    ),
+                ));
+            }
+        }
+        match check_proof_of_work(&header) {
+            Ok(true) => Ok(BlvmStatus::BlvmOk as i32),
+            Ok(false) => Err((
+                BlvmStatus::BlvmConsensusInvalid,
+                "block header proof-of-work does not meet target".to_string(),
+            )),
+            Err(e) => Err((
+                BlvmStatus::BlvmConsensusInvalid,
+                format!("invalid proof-of-work target: {e}"),
+            )),
+        }
     })
 }

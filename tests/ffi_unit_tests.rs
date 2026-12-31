@@ -1,4 +1,4 @@
-//! Deterministic unit & adversarial fuzz-smoke tests for `blvm-ffi` (v0.2.0).
+//! Deterministic unit & adversarial fuzz-smoke tests for `blvm-ffi` (v0.3.0).
 
 use blvm_consensus::types::{OutPoint, UtxoSet};
 use blvm_ffi::abi_core::{
@@ -103,6 +103,7 @@ fn fuzz_smoke_all_entry_points_never_crash() {
         }
 
         let mut undo = BlvmBuffer::empty();
+        let mut delta = BlvmBuffer::empty();
         if unsafe {
             blvm_connect_block(
                 0,
@@ -118,12 +119,16 @@ fn fuzz_smoke_all_entry_points_never_crash() {
                 0,
                 std::ptr::null(),
                 0,
-                false,
+                std::ptr::null(),
                 &mut undo,
+                &mut delta,
             )
         } == BlvmStatus::BlvmOk as i32
         {
-            unsafe { blvm_buffer_free(undo) };
+            unsafe {
+                blvm_buffer_free(undo);
+                blvm_buffer_free(delta);
+            }
         }
 
         let mut out = UtxoSet::default();

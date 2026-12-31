@@ -119,17 +119,8 @@ jobs:
         run: |
           VERSION=$(grep -A 10 '^\[package\]' Cargo.toml | grep '^version = ' | head -1 | sed -E 's/^version = "([^"]+)".*/\1/')
           echo "crate version ${VERSION}"
-          if [ "${VERSION}" != "0.3.0" ]; then
-            echo "ABI is not 0.3.0 yet; skipping crates.io publish"
-            echo "do_release=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
-            echo "CARGO_REGISTRY_TOKEN not set, skipping release and crates.io publish"
-            echo "do_release=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "do_release=true" >> "$GITHUB_OUTPUT"
+          echo "ffi crates.io publish stays off until a later explicit release"
+          echo "do_release=false" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust
         if: steps.gate.outputs.do_release == 'true'
