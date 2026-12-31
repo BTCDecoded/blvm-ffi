@@ -1,0 +1,24 @@
+[package]
+name = "blvm-ffi"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+repository = "https://github.com/BTCDecoded/blvm-ffi"
+description = "Thin C-ABI shim over BTCDecoded blvm-consensus and blvm-protocol"
+
+[lib]
+name = "blvm_ffi"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+# Exact upstream pins from BTCDecoded (MIT License).
+# Cargo.lock is committed because blvm-consensus pulls blvm-primitives and
+# blvm-secp256k1 on loose 0.1 constraints.
+blvm-consensus = "=0.1.113"
+blvm-protocol = "=0.1.71"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+panic = "unwind" # Required so std::panic::catch_unwind guards every extern "C" entry point

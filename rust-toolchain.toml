@@ -1,0 +1,6 @@
+# Rust toolchain pin for OrangeHeart / blvm-ffi
+# blvm-consensus (0.1.112) and blvm-protocol (0.1.71) require Rust >= 1.85 (edition 2024).
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
