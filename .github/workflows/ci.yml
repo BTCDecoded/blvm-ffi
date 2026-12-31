@@ -129,11 +129,16 @@ jobs:
         run: |
           VERSION=$(grep -A 10 '^\[package\]' Cargo.toml | grep '^version = ' | head -1 | sed -E 's/^version = "([^"]+)".*/\1/')
           echo "crate version ${VERSION}"
-          if [ "$VERSION" = "1.0.0" ]; then
-            echo "do_release=true" >> "$GITHUB_OUTPUT"
-          else
+          if [ "$VERSION" != "1.0.0" ]; then
             echo "ffi crates.io publish stays off except ABI 1.0.0"
             echo "do_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if curl -sf -A "blvm-ffi-ci" --max-time 15 "https://crates.io/api/v1/crates/blvm-ffi/${VERSION}" >/dev/null; then
+            echo "blvm-ffi ${VERSION} is already on crates.io"
+            echo "do_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "do_release=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Rust
