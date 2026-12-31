@@ -24,11 +24,11 @@
 
 /**
  * Packed semantic version: `(major << 16) | (minor << 8) | patch`.
- * Currently `0.3.0` (`0x0000_0300`).
+ * Currently `0.4.0` (`0x0000_0400`).
  */
 #define BLVM_ABI_VERSION_MAJOR 0
 
-#define BLVM_ABI_VERSION_MINOR 3
+#define BLVM_ABI_VERSION_MINOR 4
 
 #define BLVM_ABI_VERSION_PATCH 0
 
@@ -276,6 +276,10 @@ int32_t blvm_median_time_past(const uint8_t *headers_ptr,
                               uint64_t *out_mtp_unix);
 
 /**
+ * `tip_height` is the inclusion height: the height of the block that would
+ * include this transaction. Node mempool uses `tip + 1`. Passing the current
+ * tip is off by one for maturity, locktime, BIP68, and script flags.
+ *
  * # Safety
  * `tx_ptr` must be valid for reads of `tx_len` bytes.
  */
@@ -313,6 +317,7 @@ int32_t blvm_connect_block(uint32_t network_id,
                            const struct BlvmHeightMtp *prev_mtps_ptr,
                            uintptr_t prev_mtp_count,
                            const struct BlvmBip54Boundary *bip54_boundary,
+                           bool bip34_hash_matches,
                            struct BlvmBuffer *out_undo_buf,
                            struct BlvmBuffer *out_delta_buf);
 
@@ -349,6 +354,7 @@ int32_t blvm_collect_block_outpoints(const uint8_t *block_ptr,
 
 /**
  * Callback-free variant of `blvm_verify_tx_inputs`.
+ * `tip_height` is the inclusion height, same as `blvm_verify_tx_inputs`.
  *
  * # Safety
  * `tx_ptr` and `utxos_ptr` must be valid for reads of their lengths.
@@ -387,6 +393,7 @@ int32_t blvm_connect_block_with_utxos(uint32_t network_id,
                                       const struct BlvmHeightMtp *prev_mtps_ptr,
                                       uintptr_t prev_mtp_count,
                                       const struct BlvmBip54Boundary *bip54_boundary,
+                                      bool bip34_hash_matches,
                                       struct BlvmBuffer *out_undo_buf,
                                       struct BlvmBuffer *out_delta_buf);
 
@@ -412,6 +419,31 @@ int32_t blvm_disconnect_block(const uint8_t *block_ptr,
                               uintptr_t undo_len,
                               uint64_t height,
                               struct BlvmBuffer *out_delta_buf);
+
+/**
+ * True when `block_hash32` is the known height-in-coinbase activation block.
+ * Hash input is internal byte order, same as `blvm_block_header_hash`.
+ *
+ * # Safety
+ * `block_hash32` must be valid for 32 bytes; `out_known` must be non-null.
+ */
+int32_t blvm_is_known_bip34_block(uint32_t network_id,
+                                  uint64_t height,
+                                  const uint8_t *block_hash32,
+                                  bool *out_known);
+
+/**
+ * True when BIP30 duplicate lookup may be skipped at `height`.
+ * Skip requires mainnet or testnet3, `height` after activation, and
+ * `bip34_hash_matches`. Regtest, signet, and testnet4 stay unskippable.
+ *
+ * # Safety
+ * `out_skippable` must be non-null.
+ */
+int32_t blvm_bip30_lookup_skippable(uint32_t network_id,
+                                    uint64_t height,
+                                    bool bip34_hash_matches,
+                                    bool *out_skippable);
 
 /**
  * Hash an 80-byte block header. Output is internal byte order.

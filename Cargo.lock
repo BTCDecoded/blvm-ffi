@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "blvm-ffi"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blvm-consensus",
  "blvm-protocol",
@@ -93,9 +93,9 @@ dependencies = [
 
 [[package]]
 name = "blvm-protocol"
-version = "0.1.75"
+version = "0.1.76"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77879612d48233cb8e53dea898aacc62cd7981824c1fdd12da2dc6e77218dea3"
+checksum = "aa29acd28f4a053e246ac9686d725976ebe6a0f1d4c32d5024df95900cbb7b1d"
 dependencies = [
  "anyhow",
  "bech32",

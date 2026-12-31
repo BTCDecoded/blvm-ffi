@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -313,7 +314,7 @@ static void test_consensus_vectors(void) {
     int32_t conn_rc = blvm_connect_block(
         BLVM_NET_MAINNET, MAINNET_GENESIS_BLOCK, sizeof(MAINNET_GENESIS_BLOCK),
         NULL, NULL, mock_lookup_missing, 0, 0, 1231006505ULL,
-        NULL, 0, NULL, 0, NULL, &undo, &connect_delta
+        NULL, 0, NULL, 0, NULL, false, &undo, &connect_delta
     );
     assert(conn_rc == BLVM_OK);
     assert(undo.ptr != NULL && undo.len >= 5);
@@ -354,7 +355,7 @@ static void test_consensus_vectors(void) {
     assert(blvm_connect_block(
         BLVM_NET_MAINNET, MAINNET_GENESIS_BLOCK, sizeof(MAINNET_GENESIS_BLOCK),
         NULL, NULL, mock_lookup_missing, 1, 0, 0,
-        NULL, 0, NULL, 0, NULL, &undo, &connect_delta
+        NULL, 0, NULL, 0, NULL, false, &undo, &connect_delta
     ) == BLVM_INVALID_ARG);
 
     /* Height > 0 WITH mismatched expected_prev_hash32 must return BLVM_CONSENSUS_INVALID */
@@ -363,7 +364,7 @@ static void test_consensus_vectors(void) {
     assert(blvm_connect_block(
         BLVM_NET_MAINNET, MAINNET_GENESIS_BLOCK, sizeof(MAINNET_GENESIS_BLOCK),
         wrong_prev, NULL, mock_lookup_missing, 1, 1231006505ULL, 1231006505ULL,
-        &anc, 1, NULL, 0, NULL, &undo, &connect_delta
+        &anc, 1, NULL, 0, NULL, false, &undo, &connect_delta
     ) == BLVM_CONSENSUS_INVALID);
 
     /* Height > 0 WITH missing parent ancestor (height - 1) must return BLVM_CALLBACK_FAILED (never BLVM_CONSENSUS_INVALID) */
@@ -372,14 +373,14 @@ static void test_consensus_vectors(void) {
     assert(blvm_connect_block(
         BLVM_NET_MAINNET, MAINNET_GENESIS_BLOCK, sizeof(MAINNET_GENESIS_BLOCK),
         zero_prev, NULL, mock_lookup_missing, 1, 1231006505ULL, 1231006505ULL,
-        NULL, 0, NULL, 0, NULL, &undo, &connect_delta
+        NULL, 0, NULL, 0, NULL, false, &undo, &connect_delta
     ) == BLVM_CALLBACK_FAILED);
 
     /* Height == 0 WITH network_time_unix == 0 must return BLVM_INVALID_ARG */
     assert(blvm_connect_block(
         BLVM_NET_MAINNET, MAINNET_GENESIS_BLOCK, sizeof(MAINNET_GENESIS_BLOCK),
         NULL, NULL, mock_lookup_missing, 0, 0, 0,
-        NULL, 0, NULL, 0, NULL, &undo, &connect_delta
+        NULL, 0, NULL, 0, NULL, false, &undo, &connect_delta
     ) == BLVM_INVALID_ARG);
 
     /* blvm_verify_tx_inputs with callbacks & distinct DB error */
@@ -423,7 +424,7 @@ static void test_consensus_vectors(void) {
     assert(blvm_connect_block(
         BLVM_NET_MAINNET, genesis_trailing, 286,
         NULL, NULL, mock_lookup_missing, 0, 0, 1231006505ULL,
-        NULL, 0, NULL, 0, NULL, &undo, &connect_delta
+        NULL, 0, NULL, 0, NULL, false, &undo, &connect_delta
     ) == BLVM_MALFORMED_INPUT);
     {
         uint8_t dummy_undo[5] = { BLVM_UNDO_CODEC_VERSION, 0, 0, 0, 0 };
@@ -512,7 +513,7 @@ static void test_consensus_vectors(void) {
     int32_t spend_rc = blvm_connect_block(
         BLVM_NET_REGTEST, REGTEST_SPEND_BLOCK, sizeof(REGTEST_SPEND_BLOCK),
         REGTEST_GENESIS_HASH, NULL, mock_lookup_batch_op_true, 1, 1296688602ULL, 1296689202ULL,
-        &reg_anc, 1, NULL, 0, NULL, &spend_undo, &spend_delta
+        &reg_anc, 1, NULL, 0, NULL, false, &spend_undo, &spend_delta
     );
     if (spend_rc != BLVM_OK) {
         fprintf(stderr, "spend connect failed: %d\n", spend_rc);
@@ -536,7 +537,7 @@ static void test_consensus_vectors(void) {
     assert(blvm_connect_block(
         BLVM_NET_REGTEST, REGTEST_SPEND_BLOCK, sizeof(REGTEST_SPEND_BLOCK),
         REGTEST_GENESIS_HASH, NULL, mock_lookup_missing, 1, 1296688602ULL, 1296689202ULL,
-        &reg_anc, 1, NULL, 0, NULL, &undo, &connect_delta
+        &reg_anc, 1, NULL, 0, NULL, false, &undo, &connect_delta
     ) == BLVM_MISSING_UTXO);
     /* Disconnect with an undo log from a different block fails. */
     assert(blvm_disconnect_block(
@@ -635,9 +636,349 @@ static void test_concurrency(void) {
     printf("[ok] concurrency (%d threads x 200 iters)\n", NTHREADS);
 }
 
+static uint8_t *read_file(const char *path, size_t *len_out) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        fprintf(stderr, "open %s failed\n", path);
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    long n = ftell(f);
+    if (n < 0) {
+        fclose(f);
+        return NULL;
+    }
+    rewind(f);
+    uint8_t *buf = (uint8_t *)malloc((size_t)n);
+    if (buf == NULL) {
+        fclose(f);
+        return NULL;
+    }
+    if (fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        free(buf);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    *len_out = (size_t)n;
+    return buf;
+}
+
+static uint8_t *read_fixture(const char *rel, size_t *len_out) {
+    char path[512];
+    snprintf(path, sizeof(path), "../fixtures/%s", rel);
+    uint8_t *buf = read_file(path, len_out);
+    if (buf != NULL) {
+        return buf;
+    }
+    snprintf(path, sizeof(path), "tests/fixtures/%s", rel);
+    return read_file(path, len_out);
+}
+
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void hex_decode32(const char *hex, uint8_t out[32]) {
+    for (int i = 0; i < 32; i++) {
+        int hi = hex_nibble(hex[i * 2]);
+        int lo = hex_nibble(hex[i * 2 + 1]);
+        assert(hi >= 0 && lo >= 0);
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+}
+
+struct CoinMatch {
+    uint8_t hash[32];
+    uint32_t index;
+    uint32_t packed_height;
+    int64_t value;
+    const uint8_t *script;
+    uint8_t script_len;
+};
+
+static int32_t lookup_one_coin(void *ctx, const uint8_t *ops, uint32_t count, struct BlvmBuffer *out) {
+    const struct CoinMatch *coin = (const struct CoinMatch *)ctx;
+    size_t len = 4;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *op = ops + (size_t)i * 36u;
+        int match = memcmp(op, coin->hash, 32) == 0 &&
+                    op[32] == (uint8_t)(coin->index & 0xffu) &&
+                    op[33] == (uint8_t)((coin->index >> 8) & 0xffu) &&
+                    op[34] == (uint8_t)((coin->index >> 16) & 0xffu) &&
+                    op[35] == (uint8_t)((coin->index >> 24) & 0xffu);
+        len += match ? (1u + 4u + 8u + 1u + coin->script_len) : 1u;
+    }
+    struct BlvmBuffer buf = blvm_buffer_alloc(len);
+    if (buf.ptr == NULL) return BLVM_CALLBACK_FAILED;
+    uint8_t *p = buf.ptr;
+    p[0] = (uint8_t)(count & 0xffu);
+    p[1] = (uint8_t)((count >> 8) & 0xffu);
+    p[2] = (uint8_t)((count >> 16) & 0xffu);
+    p[3] = (uint8_t)((count >> 24) & 0xffu);
+    size_t off = 4;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *op = ops + (size_t)i * 36u;
+        int match = memcmp(op, coin->hash, 32) == 0 &&
+                    op[32] == (uint8_t)(coin->index & 0xffu) &&
+                    op[33] == (uint8_t)((coin->index >> 8) & 0xffu) &&
+                    op[34] == (uint8_t)((coin->index >> 16) & 0xffu) &&
+                    op[35] == (uint8_t)((coin->index >> 24) & 0xffu);
+        if (!match) {
+            p[off++] = 0;
+            continue;
+        }
+        p[off++] = 1;
+        p[off++] = (uint8_t)(coin->packed_height & 0xffu);
+        p[off++] = (uint8_t)((coin->packed_height >> 8) & 0xffu);
+        p[off++] = (uint8_t)((coin->packed_height >> 16) & 0xffu);
+        p[off++] = (uint8_t)((coin->packed_height >> 24) & 0xffu);
+        uint64_t v = (uint64_t)coin->value;
+        for (int b = 0; b < 8; b++) {
+            p[off++] = (uint8_t)((v >> (8 * b)) & 0xffu);
+        }
+        p[off++] = coin->script_len;
+        memcpy(p + off, coin->script, coin->script_len);
+        off += coin->script_len;
+    }
+    buf.len = off;
+    *out = buf;
+    return BLVM_OK;
+}
+
+static void test_inclusion_height_and_scripts(void) {
+    uint8_t op_true = 0x51;
+    uint8_t spend_hash[32];
+    memset(spend_hash, 0x11, 32);
+    struct CoinMatch mature = {
+        .index = 0,
+        .packed_height = (1u << 1) | 1u,
+        .value = 1500,
+        .script = &op_true,
+        .script_len = 1,
+    };
+    memcpy(mature.hash, spend_hash, 32);
+
+    uint64_t fee = 0;
+    /* Coinbase created at H=1. Inclusion H+99=100 fails maturity. */
+    assert(blvm_verify_tx_inputs(
+        BLVM_NET_REGTEST, SAMPLE_SPEND_TX, sizeof(SAMPLE_SPEND_TX),
+        &mature, lookup_one_coin, 100, 1700000000ULL, 1700000000ULL,
+        NULL, 0, 0, &fee
+    ) == BLVM_CONSENSUS_INVALID);
+    /* Inclusion H+100=101 succeeds. */
+    assert(blvm_verify_tx_inputs(
+        BLVM_NET_REGTEST, SAMPLE_SPEND_TX, sizeof(SAMPLE_SPEND_TX),
+        &mature, lookup_one_coin, 101, 1700000000ULL, 1700000000ULL,
+        NULL, 0, 0, &fee
+    ) == BLVM_OK);
+    /* Mixup: current tip is 100. Passing tip fails the spend node would accept. */
+    assert(blvm_verify_tx_inputs(
+        BLVM_NET_REGTEST, SAMPLE_SPEND_TX, sizeof(SAMPLE_SPEND_TX),
+        &mature, lookup_one_coin, 100, 1700000000ULL, 1700000000ULL,
+        NULL, 0, 0, &fee
+    ) == BLVM_CONSENSUS_INVALID);
+    assert(blvm_verify_tx_inputs(
+        BLVM_NET_REGTEST, SAMPLE_SPEND_TX, sizeof(SAMPLE_SPEND_TX),
+        &mature, lookup_one_coin, 101, 1700000000ULL, 1700000000ULL,
+        NULL, 0, 0, &fee
+    ) == BLVM_OK);
+
+    uint8_t lock_tx[sizeof(SAMPLE_SPEND_TX)];
+    memcpy(lock_tx, SAMPLE_SPEND_TX, sizeof(SAMPLE_SPEND_TX));
+    /* Non-final sequence. SEQUENCE_FINAL would ignore locktime. */
+    lock_tx[42] = 0xfe;
+    lock_tx[43] = 0xff;
+    lock_tx[44] = 0xff;
+    lock_tx[45] = 0xff;
+    /* Height locktime equals current tip T=200. */
+    lock_tx[57] = 200;
+    lock_tx[58] = 0;
+    lock_tx[59] = 0;
+    lock_tx[60] = 0;
+    struct CoinMatch aged = mature;
+    aged.packed_height = (10u << 1);
+    assert(blvm_verify_tx_inputs(
+        BLVM_NET_REGTEST, lock_tx, sizeof(lock_tx),
+        &aged, lookup_one_coin, 200, 1700000000ULL, 1700000000ULL,
+        NULL, 0, 0, &fee
+    ) == BLVM_CONSENSUS_INVALID);
+    assert(blvm_verify_tx_inputs(
+        BLVM_NET_REGTEST, lock_tx, sizeof(lock_tx),
+        &aged, lookup_one_coin, 201, 1700000000ULL, 1700000000ULL,
+        NULL, 0, 0, &fee
+    ) == BLVM_OK);
+
+    size_t signed_len = 0, bad_len = 0, wit_len = 0;
+    uint8_t *signed_tx = read_fixture("script-vectors/p2pkh_signed.bin", &signed_len);
+    uint8_t *bad_tx = read_fixture("script-vectors/p2pkh_bad_sig.bin", &bad_len);
+    uint8_t *wit_tx = read_fixture("script-vectors/witness_tx.bin", &wit_len);
+    assert(signed_tx && bad_tx && wit_tx);
+
+    uint8_t p2pkh_script[25] = {
+        0x76, 0xa9, 0x14,
+        0x75, 0x1e, 0x76, 0xe8, 0x19, 0x91, 0x96, 0xd4, 0x54,
+        0x94, 0x1c, 0x45, 0xd1, 0xb3, 0xa3, 0x23, 0xf1, 0x43,
+        0x3b, 0xd6, 0x88, 0xac,
+    };
+    struct CoinMatch p2pkh = {
+        .index = 0,
+        .packed_height = (10u << 1),
+        .value = 100000,
+        .script = p2pkh_script,
+        .script_len = 25,
+    };
+    memset(p2pkh.hash, 0x42, 32);
+    assert(blvm_verify_tx_inputs(
+        BLVM_NET_REGTEST, signed_tx, signed_len,
+        &p2pkh, lookup_one_coin, 200, 1700000000ULL, 1700000000ULL,
+        NULL, 0, 0, &fee
+    ) == BLVM_OK);
+    assert(blvm_verify_tx_inputs(
+        BLVM_NET_REGTEST, bad_tx, bad_len,
+        &p2pkh, lookup_one_coin, 200, 1700000000ULL, 1700000000ULL,
+        NULL, 0, 0, &fee
+    ) == BLVM_CONSENSUS_INVALID);
+
+    uint8_t txid[32], wtxid[32];
+    assert(blvm_tx_id(wit_tx, wit_len, txid) == BLVM_OK);
+    assert(blvm_wtx_id(wit_tx, wit_len, wtxid) == BLVM_OK);
+    assert(memcmp(txid, wtxid, 32) != 0);
+
+    free(signed_tx);
+    free(bad_tx);
+    free(wit_tx);
+    printf("[ok] inclusion_height_and_scripts\n");
+}
+
+static void test_bip34_helpers(void) {
+    static const uint8_t MAINNET_BIP34[32] = {
+        0xb8, 0x08, 0x08, 0x9c, 0x75, 0x6a, 0xdd, 0x15, 0x91, 0xb1, 0xd1, 0x7b,
+        0xab, 0x44, 0xbb, 0xa3, 0xfe, 0xd9, 0xe0, 0x2f, 0x94, 0x2a, 0xb4, 0x89,
+        0x4b, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    bool known = false;
+    assert(blvm_is_known_bip34_block(BLVM_NET_MAINNET, 227931, MAINNET_BIP34, &known) == BLVM_OK);
+    assert(known);
+    uint8_t zero[32];
+    memset(zero, 0, 32);
+    assert(blvm_is_known_bip34_block(BLVM_NET_MAINNET, 227931, zero, &known) == BLVM_OK);
+    assert(!known);
+
+    bool skip = false;
+    assert(blvm_bip30_lookup_skippable(BLVM_NET_MAINNET, 227932, true, &skip) == BLVM_OK);
+    assert(skip);
+    assert(blvm_bip30_lookup_skippable(BLVM_NET_MAINNET, 227932, false, &skip) == BLVM_OK);
+    assert(!skip);
+    assert(blvm_bip30_lookup_skippable(BLVM_NET_TESTNET3, 21112, true, &skip) == BLVM_OK);
+    assert(skip);
+    assert(blvm_bip30_lookup_skippable(BLVM_NET_REGTEST, 200, true, &skip) == BLVM_OK);
+    assert(!skip);
+    printf("[ok] bip34_helpers\n");
+}
+
+static int32_t connect_skip_block(uint32_t net, const uint8_t *block, size_t block_len,
+                                  const uint8_t prev[32], uint64_t height, uint64_t mtp,
+                                  uint64_t network_time, const struct BlvmHeightBitsTime *anc,
+                                  uintptr_t anc_count, bool flag, struct CoinMatch *dup) {
+    struct BlvmBuffer undo = { NULL, 0, 0 };
+    struct BlvmBuffer delta = { NULL, 0, 0 };
+    int32_t rc = blvm_connect_block(
+        net, block, block_len, prev, dup, lookup_one_coin, height, mtp, network_time,
+        anc, anc_count, NULL, 0, NULL, flag, &undo, &delta
+    );
+    if (rc == BLVM_OK) {
+        blvm_buffer_free(undo);
+        blvm_buffer_free(delta);
+    }
+    return rc;
+}
+
+static void test_bip30_skip_connect(void) {
+    size_t tn_len = 0, rt_len = 0;
+    uint8_t *tn = read_fixture("bip30-skip-testnet/block.bin", &tn_len);
+    uint8_t *rt = read_fixture("bip30-dup-regtest/block.bin", &rt_len);
+    assert(tn && rt);
+
+    uint8_t tn_prev[32], tn_txid[32], rt_prev[32], rt_txid[32];
+    memset(tn_prev, 0x11, 32);
+    memset(rt_prev, 0x33, 32);
+    hex_decode32("0b892df5d9f37439015b3449692f670c21fd3df70793a8f5aac8a080e3ab8ec3", tn_txid);
+    hex_decode32("3fef35775f873444f8955f9c6b41416e68ba44f1c6fe7b8f207234394041dc9d", rt_txid);
+
+    uint8_t op_true = 0x51;
+    struct CoinMatch tn_dup = {
+        .index = 0,
+        .packed_height = (1u << 1) | 1u,
+        .value = 5000000000LL,
+        .script = &op_true,
+        .script_len = 1,
+    };
+    memcpy(tn_dup.hash, tn_txid, 32);
+    struct CoinMatch rt_dup = tn_dup;
+    memcpy(rt_dup.hash, rt_txid, 32);
+
+    struct BlvmHeightBitsTime tn_anc = { 21111, 0x1d00ffffu, 0, 1700000000ULL };
+    int32_t rc_false = connect_skip_block(
+        BLVM_NET_TESTNET3, tn, tn_len, tn_prev, 21112, 1700000000ULL, 1700001202ULL,
+        &tn_anc, 1, false, &tn_dup
+    );
+    if (rc_false != BLVM_CONSENSUS_INVALID) {
+        fprintf(stderr, "testnet skip flag false rc=%d\n", rc_false);
+        uint8_t msg[256];
+        blvm_last_error_copy(msg, sizeof(msg));
+        fprintf(stderr, "%s\n", msg);
+    }
+    assert(rc_false == BLVM_CONSENSUS_INVALID);
+
+    int32_t rc_true = connect_skip_block(
+        BLVM_NET_TESTNET3, tn, tn_len, tn_prev, 21112, 1700000000ULL, 1700001202ULL,
+        &tn_anc, 1, true, &tn_dup
+    );
+    if (rc_true != BLVM_OK) {
+        fprintf(stderr, "testnet skip flag true rc=%d\n", rc_true);
+        uint8_t msg[256];
+        blvm_last_error_copy(msg, sizeof(msg));
+        fprintf(stderr, "%s\n", msg);
+    }
+    assert(rc_true == BLVM_OK);
+
+    struct BlvmHeightBitsTime rt_anc[200];
+    for (int i = 0; i < 200; i++) {
+        rt_anc[i].height = (uint64_t)i;
+        rt_anc[i].bits = 0x207fffffu;
+        rt_anc[i]._pad = 0;
+        rt_anc[i].timestamp = 1700000000ULL;
+    }
+    int32_t rc_reg = connect_skip_block(
+        BLVM_NET_REGTEST, rt, rt_len, rt_prev, 200, 1700000000ULL, 1700000002ULL,
+        rt_anc, 200, true, &rt_dup
+    );
+    if (rc_reg != BLVM_CONSENSUS_INVALID) {
+        fprintf(stderr, "regtest dup flag true rc=%d\n", rc_reg);
+        uint8_t msg[256];
+        blvm_last_error_copy(msg, sizeof(msg));
+        fprintf(stderr, "%s\n", msg);
+    }
+    assert(rc_reg == BLVM_CONSENSUS_INVALID);
+
+    free(tn);
+    free(rt);
+    printf("[ok] bip30_skip_connect\n");
+}
+
 int main(void) {
     test_abi_core();
     test_consensus_vectors();
+    test_inclusion_height_and_scripts();
+    test_bip34_helpers();
+    test_bip30_skip_connect();
     test_protocol_vectors();
     test_concurrency();
     printf("ALL blvm-ffi C HARNESS TESTS PASSED\n");

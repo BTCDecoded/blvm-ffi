@@ -1,16 +1,16 @@
 //! Domain-agnostic C-ABI primitives (seed for the standalone `Stent` project).
 //!
 //! This module intentionally has **zero** Bitcoin or `blvm-*` dependencies.
-//! ABI version `0.3.0` (`0x0000_0300`).
+//! ABI version `0.4.0` (`0x0000_0400`).
 
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 
 /// Packed semantic version: `(major << 16) | (minor << 8) | patch`.
-/// Currently `0.3.0` (`0x0000_0300`).
+/// Currently `0.4.0` (`0x0000_0400`).
 pub const BLVM_ABI_VERSION_MAJOR: u32 = 0;
-pub const BLVM_ABI_VERSION_MINOR: u32 = 3;
+pub const BLVM_ABI_VERSION_MINOR: u32 = 4;
 pub const BLVM_ABI_VERSION_PATCH: u32 = 0;
 
 pub const BLVM_ABI_VERSION_PACKED: u32 =

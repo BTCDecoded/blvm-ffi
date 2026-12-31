@@ -12,7 +12,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use blvm_consensus::bip_validation::check_bip90_network;
+use blvm_consensus::bip_validation::{
+    bip30_lookup_skippable, check_bip90_network, is_known_bip34_block,
+};
 use blvm_consensus::bip113::get_median_time_past;
 use blvm_consensus::block::calculate_script_flags_for_block_network;
 use blvm_consensus::block::{
@@ -437,6 +439,7 @@ fn build_validated_block_context(
     ancestors: &[BlvmHeightBitsTime],
     prev_mtps: &[BlvmHeightMtp],
     bip54_boundary: Option<Bip54BoundaryTimestamps>,
+    bip34_hash_matches: bool,
 ) -> Result<BlockValidationContext, (BlvmStatus, String)> {
     if height > 0 {
         let prev_slice =
@@ -474,7 +477,7 @@ fn build_validated_block_context(
         median_time_past: mtp_unix,
         difficulty_ancestor: anc_fn,
         sequence_prev_mtp: mtp_fn,
-        bip34_hash_matches: false,
+        bip34_hash_matches,
         signet_challenge: None,
         bip54_activation_override: None,
         bip54_boundary,
@@ -716,6 +719,10 @@ pub unsafe extern "C" fn blvm_median_time_past(
     })
 }
 
+/// `tip_height` is the inclusion height: the height of the block that would
+/// include this transaction. Node mempool uses `tip + 1`. Passing the current
+/// tip is off by one for maturity, locktime, BIP68, and script flags.
+///
 /// # Safety
 /// `tx_ptr` must be valid for reads of `tx_len` bytes.
 #[unsafe(no_mangle)]
@@ -866,6 +873,7 @@ fn connect_decoded_block(
     ancestors: &[BlvmHeightBitsTime],
     prev_mtps: &[BlvmHeightMtp],
     bip54_boundary: Option<Bip54BoundaryTimestamps>,
+    bip34_hash_matches: bool,
 ) -> Result<(Vec<u8>, Vec<u8>), (BlvmStatus, String)> {
     let network = network_id_to_consensus(network_id)?;
     let _validated = build_validated_block_context(
@@ -878,6 +886,7 @@ fn connect_decoded_block(
         ancestors,
         prev_mtps,
         bip54_boundary,
+        bip34_hash_matches,
     )?;
     require_spent_utxos(block, &utxo_set)?;
 
@@ -909,7 +918,7 @@ fn connect_decoded_block(
     proto_ctx.median_time_past = mtp_unix;
 
     let (result, new_utxos, undo_log) = engine
-        .validate_and_connect_block_strict_with_undo(
+        .validate_and_connect_block_strict_with_undo_bip34(
             block,
             witnesses,
             &utxo_set,
@@ -919,6 +928,7 @@ fn connect_decoded_block(
             mtp_fn,
             bip54_boundary,
             None,
+            bip34_hash_matches,
         )
         .map_err(map_protocol_connect_err)?;
     if let ValidationResult::Invalid(reason) = result {
@@ -950,6 +960,7 @@ pub unsafe extern "C" fn blvm_connect_block(
     prev_mtps_ptr: *const BlvmHeightMtp,
     prev_mtp_count: usize,
     bip54_boundary: *const BlvmBip54Boundary,
+    bip34_hash_matches: bool,
     out_undo_buf: *mut BlvmBuffer,
     out_delta_buf: *mut BlvmBuffer,
 ) -> i32 {
@@ -982,6 +993,7 @@ pub unsafe extern "C" fn blvm_connect_block(
             ancestors,
             prev_mtps,
             bip54,
+            bip34_hash_matches,
         )?;
         unsafe {
             write_out(
@@ -1130,6 +1142,7 @@ pub unsafe extern "C" fn blvm_collect_block_outpoints(
 }
 
 /// Callback-free variant of `blvm_verify_tx_inputs`.
+/// `tip_height` is the inclusion height, same as `blvm_verify_tx_inputs`.
 ///
 /// # Safety
 /// `tx_ptr` and `utxos_ptr` must be valid for reads of their lengths.
@@ -1298,6 +1311,7 @@ pub unsafe extern "C" fn blvm_connect_block_with_utxos(
     prev_mtps_ptr: *const BlvmHeightMtp,
     prev_mtp_count: usize,
     bip54_boundary: *const BlvmBip54Boundary,
+    bip34_hash_matches: bool,
     out_undo_buf: *mut BlvmBuffer,
     out_delta_buf: *mut BlvmBuffer,
 ) -> i32 {
@@ -1334,6 +1348,7 @@ pub unsafe extern "C" fn blvm_connect_block_with_utxos(
             ancestors,
             prev_mtps,
             bip54,
+            bip34_hash_matches,
         )?;
         unsafe {
             write_out(
@@ -1413,6 +1428,62 @@ pub unsafe extern "C" fn blvm_disconnect_block(
                 "out_delta_buf",
             )?
         };
+        Ok(BlvmStatus::BlvmOk as i32)
+    })
+}
+
+/// True when `block_hash32` is the known height-in-coinbase activation block.
+/// Hash input is internal byte order, same as `blvm_block_header_hash`.
+///
+/// # Safety
+/// `block_hash32` must be valid for 32 bytes; `out_known` must be non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn blvm_is_known_bip34_block(
+    network_id: u32,
+    height: u64,
+    block_hash32: *const u8,
+    out_known: *mut bool,
+) -> i32 {
+    ffi_guard(|| {
+        if out_known.is_null() {
+            return Err((
+                BlvmStatus::BlvmInvalidArg,
+                "output pointer out_known is null".to_string(),
+            ));
+        }
+        let network = network_id_to_consensus(network_id)?;
+        let hash_slice = unsafe { borrowed_slice(block_hash32, 32, "block_hash32")? };
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(hash_slice);
+        let known = is_known_bip34_block(network, height, &hash);
+        unsafe { write_out(out_known, known, "out_known")? };
+        Ok(BlvmStatus::BlvmOk as i32)
+    })
+}
+
+/// True when BIP30 duplicate lookup may be skipped at `height`.
+/// Skip requires mainnet or testnet3, `height` after activation, and
+/// `bip34_hash_matches`. Regtest, signet, and testnet4 stay unskippable.
+///
+/// # Safety
+/// `out_skippable` must be non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn blvm_bip30_lookup_skippable(
+    network_id: u32,
+    height: u64,
+    bip34_hash_matches: bool,
+    out_skippable: *mut bool,
+) -> i32 {
+    ffi_guard(|| {
+        if out_skippable.is_null() {
+            return Err((
+                BlvmStatus::BlvmInvalidArg,
+                "output pointer out_skippable is null".to_string(),
+            ));
+        }
+        let network = network_id_to_consensus(network_id)?;
+        let skippable = bip30_lookup_skippable(network, height, bip34_hash_matches);
+        unsafe { write_out(out_skippable, skippable, "out_skippable")? };
         Ok(BlvmStatus::BlvmOk as i32)
     })
 }

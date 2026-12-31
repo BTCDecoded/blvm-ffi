@@ -25,3 +25,6 @@
 tests/c_harness/build/
 tests/blood_smoke/build/
 tests/blood_smoke/target/
+tests/foreign_ibd/build/
+include/blvm_ffi.generated.h
+/.cargo/
