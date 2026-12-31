@@ -1,0 +1,14 @@
+{
+  "network": "mainnet",
+  "height": 100,
+  "blocks": 101,
+  "tip_hash": "000000007bc154e0fa7ea32218a72fe2c1bb9f86cf8c9ebf9a715ed27fdb229a",
+  "genesis_hash": "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
+  "block_1_hash": "00000000839a8e6886ab5951d76f411475428afc90947ee320161bbf18eb6048",
+  "source": "blockstream.info raw blocks, header hash verified locally",
+  "magic": "f9beb4d9",
+  "xor": false,
+  "utxo_count": 100,
+  "internal_tip": "9a22db7fd25e719abf9e8ccf869fbbc1e22fa71822a37efae054c17b00000000",
+  "generated_by": "hash-verified blockstream.info raw blocks 0..=100 assembled as Core blk"
+}

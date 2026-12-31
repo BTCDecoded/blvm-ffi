@@ -14,6 +14,8 @@ soak: $(LIB_STATIC)
 	mkdir -p build
 	$(CC) $(CFLAGS) sync_regtest.c -o build/sync_regtest $(LDFLAGS)
 	./build/sync_regtest
+	$(CC) $(CFLAGS) sync_mainnet.c -o build/sync_mainnet $(LDFLAGS)
+	./build/sync_mainnet
 
 $(LIB_STATIC):
 	cargo build --locked -p blvm-ffi $(if $(filter release,$(PROFILE)),--release) --manifest-path $(ROOT)/Cargo.toml

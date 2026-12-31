@@ -50,7 +50,7 @@ On this host, Valgrind may need matching glibc debuginfo. `tests/c_harness/run-v
 - [`docs/RFC-blvm-ffi.md`](docs/RFC-blvm-ffi.md) — ABI surface and status codes
 - [`CODEC.md`](CODEC.md) — batch UTXO lookup, undo, and delta encodings
 - [`include/blvm_ffi.h`](include/blvm_ffi.h) — generated C header (`cbindgen`)
-- [`docs/MAINNET_BLK_GAP.md`](docs/MAINNET_BLK_GAP.md) — missing Core mainnet `blk` source
+- [`docs/MAINNET_BLK_GAP.md`](docs/MAINNET_BLK_GAP.md) — vendored mainnet prefix through block 100
 
 ## License
 
