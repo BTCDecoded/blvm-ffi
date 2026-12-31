@@ -1,8 +1,8 @@
 # RFC: `blvm-ffi` C ABI
 
-**Status:** ABI `0.3.0`  
+**Status:** ABI `0.4.0`  
 **Repository:** `BTCDecoded/blvm-ffi`  
-**Pins:** `blvm-consensus` `0.1.117`, `blvm-protocol` `0.1.75`
+**Pins:** `blvm-consensus` `0.1.117`, `blvm-protocol` `0.1.76`
 
 ## Summary
 
@@ -31,7 +31,7 @@ Missing difficulty ancestors map to `BLVM_CALLBACK_FAILED`, never `BLVM_CONSENSU
 
 Core: `blvm_abi_version`, `blvm_buffer_alloc`, `blvm_buffer_free`, `blvm_last_error_len`, `blvm_last_error_copy`, `blvm_abi_selftest_panic`.
 
-Consensus and chain helpers: `blvm_check_proof_of_work`, `blvm_get_block_subsidy`, `blvm_merkle_root`, `blvm_check_transaction`, `blvm_next_required_bits`, `blvm_median_time_past`, `blvm_collect_tx_outpoints`, `blvm_collect_block_outpoints`, `blvm_verify_tx_inputs`, `blvm_verify_tx_inputs_with_utxos`, `blvm_connect_block`, `blvm_connect_block_with_utxos`, `blvm_disconnect_block`, `blvm_calculate_chain_work`, `blvm_should_reorganize`, `blvm_block_header_hash`, `blvm_tx_id`, `blvm_wtx_id`, `blvm_validate_prev_block_hash`, `blvm_validate_block_header`.
+Consensus and chain helpers: `blvm_check_proof_of_work`, `blvm_get_block_subsidy`, `blvm_merkle_root`, `blvm_check_transaction`, `blvm_next_required_bits`, `blvm_median_time_past`, `blvm_collect_tx_outpoints`, `blvm_collect_block_outpoints`, `blvm_verify_tx_inputs`, `blvm_verify_tx_inputs_with_utxos`, `blvm_connect_block`, `blvm_connect_block_with_utxos`, `blvm_disconnect_block`, `blvm_calculate_chain_work`, `blvm_should_reorganize`, `blvm_block_header_hash`, `blvm_tx_id`, `blvm_wtx_id`, `blvm_validate_prev_block_hash`, `blvm_validate_block_header`, `blvm_is_known_bip34_block`, `blvm_bip30_lookup_skippable`.
 
 Protocol: `blvm_network_params`, `blvm_validate_message_limits`, `blvm_p2p_checksum`, `blvm_encode_p2p_frame`, `blvm_decode_p2p_frame`.
 
@@ -48,7 +48,9 @@ Parent hash linkage is `blvm_validate_prev_block_hash`. Connect still requires `
 
 ## Connect and disconnect
 
-Connect takes `network_time_unix`, MTP, difficulty ancestors, previous MTPs, and an optional `BlvmBip54Boundary`. It routes through `BitcoinProtocolEngine::validate_and_connect_block_strict_with_undo`. The helper rejects `network_time == 0` and, above height 0, `median_time_past == 0`. It does not use the wall clock.
+Connect takes `network_time_unix`, MTP, difficulty ancestors, previous MTPs, an optional `BlvmBip54Boundary`, and `bip34_hash_matches`. It routes through `BitcoinProtocolEngine::validate_and_connect_block_strict_with_undo_bip34`. The helper rejects `network_time == 0` and, above height 0, `median_time_past == 0`. It does not use the wall clock.
+
+Start `bip34_hash_matches` false. When connecting a block, if `blvm_is_known_bip34_block` is true for that height and internal hash, set the flag true, then connect with that flag. Skip still requires `height > activation`.
 
 Connect looks up spent inputs and BIP30 outputs. Intra-block spends are skipped. A missing spent coin is `BLVM_MISSING_UTXO`. Success writes an undo log and a forward UTXO delta.
 
@@ -56,7 +58,7 @@ Disconnect decodes the block with leftover-byte rejection, checks that the undo 
 
 ## Verify
 
-Default verify checks transaction structure, finality, inputs, fees, BIP68, and scripts. Scripts use the consensus flag set for the tip height and network. `BLVM_VERIFY_FLAG_INPUTS_ONLY` skips scripts. `BLVM_VERIFY_FLAG_STANDARD` also requires `is_standard_tx`.
+Default verify checks transaction structure, finality, inputs, fees, BIP68, and scripts. Scripts use the consensus flag set for the inclusion height and network. `tip_height` is that inclusion height. Node mempool uses `tip + 1`. `BLVM_VERIFY_FLAG_INPUTS_ONLY` skips scripts. `BLVM_VERIFY_FLAG_STANDARD` also requires `is_standard_tx`.
 
 Time-based BIP68 needs `prev_mtps`. Above height 0, `mtp_unix == 0` is `BLVM_INVALID_ARG`. There is no fallback from MTP to `network_time`.
 

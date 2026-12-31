@@ -1,6 +1,6 @@
 [package]
 name = "blvm-ffi"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.85"
@@ -16,7 +16,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # Cargo.lock is committed because blvm-consensus pulls blvm-primitives and
 # blvm-secp256k1 on loose 0.1 constraints.
 blvm-consensus = "=0.1.117"
-blvm-protocol = "=0.1.75"
+blvm-protocol = "=0.1.76"
 
 [profile.release]
 opt-level = 3

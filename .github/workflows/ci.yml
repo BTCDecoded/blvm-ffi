@@ -73,11 +73,21 @@ jobs:
       - name: cbindgen header
         run: |
           cargo install --locked cbindgen --version "${CBINDGEN_VERSION}"
-          cbindgen --config cbindgen.toml --crate blvm-ffi --output /tmp/blvm_ffi.h
-          diff -u include/blvm_ffi.h /tmp/blvm_ffi.h
+          cbindgen --config cbindgen.toml --crate blvm-ffi --output include/blvm_ffi.generated.h
+          diff -u include/blvm_ffi.h include/blvm_ffi.generated.h
+          rm -f include/blvm_ffi.generated.h
 
       - name: Codec fuzz smoke
         run: cargo test --locked --test codec_fuzz_smoke --test ffi_unit_tests fuzz_smoke_all_entry_points_never_crash
+
+      - name: Release C harness
+        run: |
+          cargo build --locked --release
+          make -C tests/c_harness PROFILE=release strict
+          python3 tests/python_smoke.py
+
+      - name: Foreign-node IBD soak
+        run: make -C tests/foreign_ibd soak
 
   security:
     name: Security
@@ -114,13 +124,17 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Skip publish until ABI 0.3.0 is honest
+      - name: Publish gate
         id: gate
         run: |
           VERSION=$(grep -A 10 '^\[package\]' Cargo.toml | grep '^version = ' | head -1 | sed -E 's/^version = "([^"]+)".*/\1/')
           echo "crate version ${VERSION}"
-          echo "ffi crates.io publish stays off until a later explicit release"
-          echo "do_release=false" >> "$GITHUB_OUTPUT"
+          if [ "$VERSION" = "0.4.0" ]; then
+            echo "do_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ffi crates.io publish stays off except ABI 0.4.0"
+            echo "do_release=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Install Rust
         if: steps.gate.outputs.do_release == 'true'

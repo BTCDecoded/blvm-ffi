@@ -1,0 +1,12 @@
+{
+  "network": "testnet3",
+  "height": 21112,
+  "parent_timestamp": 1700000000,
+  "timestamp": 1700001201,
+  "mtp": 1700000000,
+  "network_time": 1700001202,
+  "bits": 486604799,
+  "parent_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+  "block_hash": "b78b030c0eac64c8c7afb8999d95e1f03f451269b6f5c2e17f085a4d00000000",
+  "coinbase_txid": "0b892df5d9f37439015b3449692f670c21fd3df70793a8f5aac8a080e3ab8ec3"
+}

@@ -1,0 +1,12 @@
+{
+  "network": "regtest",
+  "height": 200,
+  "parent_timestamp": 1700000000,
+  "timestamp": 1700000001,
+  "mtp": 1700000000,
+  "network_time": 1700000002,
+  "bits": 545259519,
+  "parent_hash": "3333333333333333333333333333333333333333333333333333333333333333",
+  "block_hash": "35758ce6c7308c3a498a2bf4899252f73f1448326051d2abbfff940143eee72d",
+  "coinbase_txid": "3fef35775f873444f8955f9c6b41416e68ba44f1c6fe7b8f207234394041dc9d"
+}
