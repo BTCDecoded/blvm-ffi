@@ -1,10 +1,10 @@
 language = "C"
 header = """
 /*
- * blvm_ffi.h — Generated C-ABI header for blvm-ffi (BTCDecoded / OrangeHeart)
+ * blvm_ffi.h — Generated C-ABI header for blvm-ffi (BTCDecoded)
  *
  * DO NOT EDIT BY HAND. Regenerate via:
- *   cbindgen --config ffi/blvm-ffi/cbindgen.toml --crate blvm-ffi --output ffi/blvm-ffi/include/blvm_ffi.h
+ *   cbindgen --config cbindgen.toml --crate blvm-ffi --output include/blvm_ffi.h
  *
  * Ownership & Safety Contract:
  *   - All input slices (ptr, len) are borrowed only for the duration of the call.
@@ -27,6 +27,7 @@ include = [
     "BlvmNetworkParams",
     "BlvmHeightBitsTime",
     "BlvmHeightMtp",
+    "BlvmBip54Boundary",
     "BlvmUtxoLookupBatchFn",
 ]
 

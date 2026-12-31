@@ -1,8 +1,8 @@
 /*
- * blvm_ffi.h — Generated C-ABI header for blvm-ffi (BTCDecoded / OrangeHeart)
+ * blvm_ffi.h — Generated C-ABI header for blvm-ffi (BTCDecoded)
  *
  * DO NOT EDIT BY HAND. Regenerate via:
- *   cbindgen --config ffi/blvm-ffi/cbindgen.toml --crate blvm-ffi --output ffi/blvm-ffi/include/blvm_ffi.h
+ *   cbindgen --config cbindgen.toml --crate blvm-ffi --output include/blvm_ffi.h
  *
  * Ownership & Safety Contract:
  *   - All input slices (ptr, len) are borrowed only for the duration of the call.
@@ -24,11 +24,11 @@
 
 /**
  * Packed semantic version: `(major << 16) | (minor << 8) | patch`.
- * Currently `0.2.0` (`0x0000_0200`).
+ * Currently `0.3.0` (`0x0000_0300`).
  */
 #define BLVM_ABI_VERSION_MAJOR 0
 
-#define BLVM_ABI_VERSION_MINOR 2
+#define BLVM_ABI_VERSION_MINOR 3
 
 #define BLVM_ABI_VERSION_PATCH 0
 
@@ -50,7 +50,7 @@
 
 #define BLVM_VERIFY_FLAG_STANDARD (1 << 0)
 
-#define BLVM_VERIFY_FLAG_FULL_SCRIPTS (1 << 1)
+#define BLVM_VERIFY_FLAG_INPUTS_ONLY (1 << 1)
 
 /**
  * Uniform C-ABI status codes returned by every `extern "C"` entry point.
@@ -170,6 +170,14 @@ typedef struct BlvmHeightMtp {
     uint64_t mtp_unix;
 } BlvmHeightMtp;
 
+/**
+ * Optional BIP54 boundary timestamps for a connect at a retarget edge.
+ */
+typedef struct BlvmBip54Boundary {
+    uint64_t timestamp_n_minus_1;
+    uint64_t timestamp_n_minus_2015;
+} BlvmBip54Boundary;
+
 typedef struct BlvmNetworkParams {
     uint8_t magic[4];
     uint16_t default_port;
@@ -279,6 +287,8 @@ int32_t blvm_verify_tx_inputs(uint32_t network_id,
                               uint64_t tip_height,
                               uint64_t mtp_unix,
                               uint64_t network_time_unix,
+                              const struct BlvmHeightMtp *prev_mtps_ptr,
+                              uintptr_t prev_mtp_count,
                               uint32_t flags,
                               uint64_t *out_fee_sats);
 
@@ -302,8 +312,9 @@ int32_t blvm_connect_block(uint32_t network_id,
                            uintptr_t ancestor_count,
                            const struct BlvmHeightMtp *prev_mtps_ptr,
                            uintptr_t prev_mtp_count,
-                           bool skip_scripts,
-                           struct BlvmBuffer *out_undo_buf);
+                           const struct BlvmBip54Boundary *bip54_boundary,
+                           struct BlvmBuffer *out_undo_buf,
+                           struct BlvmBuffer *out_delta_buf);
 
 /**
  * # Safety
@@ -350,6 +361,8 @@ int32_t blvm_verify_tx_inputs_with_utxos(uint32_t network_id,
                                          uint64_t tip_height,
                                          uint64_t mtp_unix,
                                          uint64_t network_time_unix,
+                                         const struct BlvmHeightMtp *prev_mtps_ptr,
+                                         uintptr_t prev_mtp_count,
                                          uint32_t flags,
                                          uint64_t *out_fee_sats);
 
@@ -373,8 +386,9 @@ int32_t blvm_connect_block_with_utxos(uint32_t network_id,
                                       uintptr_t ancestor_count,
                                       const struct BlvmHeightMtp *prev_mtps_ptr,
                                       uintptr_t prev_mtp_count,
-                                      bool skip_scripts,
-                                      struct BlvmBuffer *out_undo_buf);
+                                      const struct BlvmBip54Boundary *bip54_boundary,
+                                      struct BlvmBuffer *out_undo_buf,
+                                      struct BlvmBuffer *out_delta_buf);
 
 /**
  * Disconnect a previously connected block using the undo log returned by
@@ -387,8 +401,7 @@ int32_t blvm_connect_block_with_utxos(uint32_t network_id,
  *   - `count` entries of `(outpoint[36], action: u8, [coin])` where
  *     `action == 0` means remove and `action == 1` means restore.
  *
- * Note: as documented upstream, `undo_log` must match `block`; `disconnect_block`
- * applies the undo log as given without re-checking that it belongs to `block`.
+ * FFI rejects an undo log whose outpoints do not match this block's spends and creates.
  *
  * # Safety
  * Pointer parameters must be valid for reads/writes of their documented sizes.
@@ -399,6 +412,59 @@ int32_t blvm_disconnect_block(const uint8_t *block_ptr,
                               uintptr_t undo_len,
                               uint64_t height,
                               struct BlvmBuffer *out_delta_buf);
+
+/**
+ * Hash an 80-byte block header. Output is internal byte order.
+ *
+ * # Safety
+ * `header_ptr` must be valid for `header_len` bytes; `out_hash32` for 32 bytes.
+ */
+int32_t blvm_block_header_hash(const uint8_t *header_ptr,
+                               uintptr_t header_len,
+                               uint8_t *out_hash32);
+
+/**
+ * Compute the txid of a serialized transaction. Trailing bytes are rejected.
+ *
+ * # Safety
+ * `tx_ptr` must be valid for `tx_len` bytes; `out_hash32` for 32 bytes.
+ */
+int32_t blvm_tx_id(const uint8_t *tx_ptr, uintptr_t tx_len, uint8_t *out_hash32);
+
+/**
+ * Compute the BIP141 wtxid of a serialized transaction. Coinbase returns 32 zero bytes.
+ *
+ * # Safety
+ * `tx_ptr` must be valid for `tx_len` bytes; `out_hash32` for 32 bytes.
+ */
+int32_t blvm_wtx_id(const uint8_t *tx_ptr, uintptr_t tx_len, uint8_t *out_hash32);
+
+/**
+ * Check `child.prev_block_hash == BlockHeaderHash(parent)`.
+ *
+ * # Safety
+ * Both header pointers must be valid for 80 bytes.
+ */
+int32_t blvm_validate_prev_block_hash(const uint8_t *child_ptr,
+                                      uintptr_t child_len,
+                                      const uint8_t *parent_ptr,
+                                      uintptr_t parent_len);
+
+/**
+ * Full header verdict: `validate_block_header`, BIP90, required bits, and PoW.
+ * Parent linkage is a separate call.
+ *
+ * # Safety
+ * `header_ptr` must be 80 bytes; `ancestors_ptr` must hold `ancestor_count` records.
+ */
+int32_t blvm_validate_block_header(uint32_t network_id,
+                                   const uint8_t *header_ptr,
+                                   uintptr_t header_len,
+                                   uint64_t height,
+                                   uint64_t mtp_unix,
+                                   uint64_t network_time_unix,
+                                   const struct BlvmHeightBitsTime *ancestors_ptr,
+                                   uintptr_t ancestor_count);
 
 /**
  * # Safety

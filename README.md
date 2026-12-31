@@ -1,39 +1,51 @@
 # blvm-ffi
 
-Thin C-ABI (`extern "C"`) shim over [`BTCDecoded/blvm-consensus`](https://github.com/BTCDecoded/blvm-consensus) and [`BTCDecoded/blvm-protocol`](https://github.com/BTCDecoded/blvm-protocol).
+Thin C ABI (`extern "C"`) over [`BTCDecoded/blvm-consensus`](https://github.com/BTCDecoded/blvm-consensus) and [`BTCDecoded/blvm-protocol`](https://github.com/BTCDecoded/blvm-protocol). A foreign node can hash headers and transactions, validate a header, connect and disconnect a block, verify a mempool transaction, and frame P2P messages without rewriting those rules.
 
-This repository is intentionally its own build root with `panic = "unwind"` so `std::panic::catch_unwind` guards every `extern "C"` entry point (returning `BLVM_INTERNAL_PANIC = -99` instead of aborting or unwinding across the C ABI).
+This repository is its own build root with `panic = "unwind"` so `std::panic::catch_unwind` guards every `extern "C"` entry point. A panic returns `BLVM_INTERNAL_PANIC = -99`.
 
-## Key Design Points (ABI `v0.2.0`)
+ABI `0.3.0`. The crate is not published to crates.io until a later explicit release.
 
-- **Naming:** `blvm_*` functions, `BLVM_*` enum variants and constants (`include/blvm_ffi.h`, generated via `cbindgen`).
-- **Strict validation context:** `blvm_connect_block` and `blvm_connect_block_with_utxos` build `BlockValidationContext::strict` (`blvm-consensus =0.1.113`) requiring `expected_prev_hash32`, `mtp_unix`, `network_time_unix`, and `difficulty_ancestor` entries. `ConsensusError::ContextUnavailable` maps to `BLVM_CALLBACK_FAILED (-6)`—never `BLVM_CONSENSUS_INVALID (-3)`.
-- **BIP30 duplicate-txid protection:** `blvm_collect_block_outpoints` and `blvm_connect_block*` include both spent input outpoints and newly created output outpoints; `found == 0` misses on newly created outpoints and intra-block spends are treated as normal.
-- **Exact pins + `Cargo.lock`:** Pins `blvm-consensus = "=0.1.113"` and `blvm-protocol = "=0.1.71"` with `Cargo.lock` committed.
-- **Header sync helpers:** Exposes `blvm_next_required_bits` and `blvm_median_time_past`.
-- **Distinct status codes:** Separates `BLVM_DB_READ_FAILED (-8)`, `BLVM_CALLBACK_FAILED (-6)`, `BLVM_MISSING_UTXO (-7)`, `BLVM_INVALID_ARG (-1)`, and `BLVM_INTERNAL_PANIC (-99)` from `BLVM_CONSENSUS_INVALID (-3)`.
+## Pins
 
-## Building & Testing
+- `blvm-consensus = "=0.1.117"`
+- `blvm-protocol = "=0.1.75"`
+- Transitive `blvm-primitives = 0.1.53` in `Cargo.lock`
+
+All three come from crates.io. There is no git pin and no committed `[patch.crates-io]` override.
+
+## Contracts
+
+- Header timestamp must be strictly later than MTP when a time context is present. Equality is invalid.
+- Parent linkage is `child.prev_block_hash == BlockHeaderHash(parent)`. `blvm_validate_prev_block_hash` checks that. `connect_block` still compares `expected_prev_hash32` to `header.prev_block_hash`.
+- `blvm_validate_block_header` runs `validate_block_header`, BIP90, required bits, and proof of work. Height 0 has no parent, so the bits equality check is skipped there, matching connect.
+- `BLVM_OK` on verify means scripts ran, unless the caller set `BLVM_VERIFY_FLAG_INPUTS_ONLY`. `BLVM_VERIFY_FLAG_STANDARD` adds policy.
+- A missing spent coin is `BLVM_MISSING_UTXO`. A missing BIP30 output lookup is a normal miss.
+- Time-based BIP68 uses previous MTPs. Verify rejects `mtp_unix == 0` when `tip_height > 0`.
+- Block decode consumes the whole buffer on connect, collect, and disconnect.
+- Connect uses caller `network_time`. Zero is rejected. Connect returns undo and a forward UTXO delta.
+- Optional BIP54 boundary timestamps may be supplied. Null means none. A missing required boundary is `BLVM_INVALID_ARG` or `BLVM_CALLBACK_FAILED`, never `BLVM_CONSENSUS_INVALID`.
+- `blvm_wtx_id` follows BIP141. Coinbase wtxid is 32 zero bytes.
+- `blvm_encode_p2p_frame` uses the same Bitcoin command allowlist as decode.
+- Disconnect rejects an undo log whose outpoints do not match the block's spends and creates.
+- `bip34_hash_matches` stays false. Signet uses the default challenge.
+
+## Building and testing
 
 ```bash
-# Rust build and unit tests
 cargo build --locked
 cargo test --locked
-
-# Strict C11 harness + ASan/UBSan + TSan + Valgrind
 make -C tests/c_harness test-all
-
-# Python ctypes smoke test
 python3 tests/python_smoke.py
 ```
 
-Note for downstream linkers on Linux: `sha2-asm` may emit an executable-stack flag on some toolchains; link with `-Wl,-z,noexecstack` where needed.
+On this host, Valgrind may need matching glibc debuginfo. `tests/c_harness/run-valgrind.sh` keeps the leak check and falls back to an Arch container when the host cannot start Valgrind.
 
 ## Documentation
 
-- [`docs/RFC-blvm-ffi.md`](docs/RFC-blvm-ffi.md) — ABI RFC and naming conventions
-- [`CODEC.md`](CODEC.md) — Wire encoding for batch UTXO lookups and undo logs
-- [`include/blvm_ffi.h`](include/blvm_ffi.h) — Generated C11 header (`cbindgen`)
+- [`docs/RFC-blvm-ffi.md`](docs/RFC-blvm-ffi.md) — ABI surface and status codes
+- [`CODEC.md`](CODEC.md) — batch UTXO lookup, undo, and delta encodings
+- [`include/blvm_ffi.h`](include/blvm_ffi.h) — generated C header (`cbindgen`)
 
 ## License
 

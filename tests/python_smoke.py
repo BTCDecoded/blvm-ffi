@@ -56,7 +56,7 @@ def main() -> None:
     lib.blvm_decode_p2p_frame.restype = ctypes.c_int32
     lib.blvm_buffer_free.argtypes = [BlvmBuffer]
 
-    assert lib.blvm_abi_version() == 0x0000_0200
+    assert lib.blvm_abi_version() == 0x0000_0300
     assert lib.blvm_get_block_subsidy(0) == 5_000_000_000
     assert lib.blvm_get_block_subsidy(210_000) == 2_500_000_000
 

@@ -26,6 +26,8 @@ All integers are **little-endian** unless suffixed with `_be`.
   - No trailing bytes permitted.
 - **Ownership:** Caller allocates `*out_coins_buf` via `blvm_buffer_alloc` and returns `BLVM_OK` (`0`), `BLVM_DB_READ_FAILED` (`-8`) on storage read error, or another negative `BlvmStatus`. `blvm-ffi` always frees `*out_coins_buf` before returning.
 
+Connect looks up spent inputs and newly created outputs. A missing spent input is `BLVM_MISSING_UTXO`. A missing new-output lookup is a normal miss used for BIP30.
+
 ## Undo Blob (`blvm_connect_block*` → `out_undo_buf`)
 | Field | Encoding | Notes |
 | :--- | :--- | :--- |
@@ -39,6 +41,11 @@ All integers are **little-endian** unless suffixed with `_be`.
 
 Both bits may be set for intra-block or overwritten (BIP30) entries, preserving lossless forward and backward transitions.
 
+Genesis connect currently returns an empty undo log (`entry_count = 0`) because the genesis coinbase is unspendable.
+
+## Connect Delta Blob (`blvm_connect_block*` → `out_delta_buf`)
+Same layout as the disconnect delta. After a successful connect, each named outpoint is restored if it is present in the post-connect set and removed otherwise. The entry count matches the undo log.
+
 ## Disconnect Delta Blob (`blvm_disconnect_block` → `out_delta_buf`)
 | Field | Encoding | Notes |
 | :--- | :--- | :--- |
@@ -49,3 +56,5 @@ Both bits may be set for intra-block or overwritten (BIP30) entries, preserving 
 `action`:
 - `0x00` (`BLVM_DELTA_ACTION_REMOVE`): Delete `outpoint` from the UTXO set.
 - `0x01` (`BLVM_DELTA_ACTION_RESTORE`): Insert/overwrite `outpoint` with the following `Coin`.
+
+Disconnect rejects an undo log whose outpoints do not match the block's spends and creates.
